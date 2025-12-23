@@ -1,0 +1,35 @@
+{
+    "models": {
+        "segment_model_path": "./models/ad_segment_models/v10.pt",
+        "brands_classify_model_path": [
+            "./models/ad_classify_models/brands/8xbet",
+            "./models/ad_classify_models/brands/96.com",
+            "./models/ad_classify_models/brands/bet365",
+            "./models/ad_classify_models/brands/betano",
+            "./models/ad_classify_models/brands/betway",
+            "./models/ad_classify_models/brands/bj88",
+            "./models/ad_classify_models/brands/boyle",
+            "./models/ad_classify_models/brands/livescorebet",
+            "./models/ad_classify_models/brands/sbotop",
+            "./models/ad_classify_models/brands/stake",
+            "./models/ad_classify_models/brands/unibet"
+        ]
+    },
+    "brands": [
+        "8xbet",
+        "96.com",
+        "bet365",
+        "betano",
+        "betway",
+        "bj88",
+        "boyle",
+        "livescorebet",
+        "sbotop",
+        "stake",
+        "unibet"
+    ],
+    "blur-strength": {
+        "default": 70,
+        "96.com": 90
+    }
+}

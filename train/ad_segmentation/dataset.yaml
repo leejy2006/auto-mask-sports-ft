@@ -1,0 +1,16 @@
+# YOLOv8 分割模型训练配置
+# new_ad_label 数据集 - 663个样本 (530 训练 / 133 验证)
+
+# 数据集路径 (相对于此配置文件的位置)
+path: ./ad_label_dataset
+train: train/images
+val: val/images
+
+# 类别定义
+# 0: board_ad - 广告牌
+# 1: jersey_ad - 球衣广告
+names:
+  0: board_ad
+  1: jersey_ad
+
+nc: 2

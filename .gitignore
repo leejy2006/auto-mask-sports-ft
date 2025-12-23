@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Models (large files)
+# Root models/ is tracked, but train subdirectory models are ignored
+train/*/models/
+*.pt
+*.pth
+*.onnx
+
+# Training outputs and datasets
+train/ad_segmentation/ad_label_dataset/
+train/ad_classifier/output/
+train/ad_classifier/models/
+runs/
+
+# Video and image assets (large files)
+assets/
+output/
+
+# Backup files
+*.bak
+*copy.py
+
+# Logs
+*.log
+
+# Config with sensitive paths (keep template)
+# default.json  # Uncomment if you don't want to track config
