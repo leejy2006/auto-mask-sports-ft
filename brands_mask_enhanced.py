@@ -348,6 +348,211 @@ def apply_blur(frame, mask, blur_strength=51):
     return result.astype(np.uint8)
 
 
+class FrameBuffer:
+    """帧缓冲区 - 用于回溯打码"""
+
+    def __init__(self, size: int, width: int, height: int):
+        """
+        Args:
+            size: 缓冲区大小（帧数）
+            width: 视频宽度
+            height: 视频高度
+        """
+        self.size = size
+        self.width = width
+        self.height = height
+        self.buffer = []
+
+    def add(self, original_frame, processed_frame, frame_number: int, track_ids: list):
+        """添加一帧到缓冲区"""
+        self.buffer.append({
+            "original": original_frame.copy(),
+            "processed": processed_frame.copy(),
+            "number": frame_number,
+            "tracks": set(track_ids)
+        })
+        if len(self.buffer) > self.size:
+            self.buffer.pop(0)
+
+    def get_recent_frames(self, count: int) -> list:
+        """获取最近的 count 帧"""
+        return self.buffer[-count:] if count <= len(self.buffer) else self.buffer.copy()
+
+    def pop_and_write(self, out, count: int = 1):
+        """将最早的 count 帧写入输出并从缓冲区移除"""
+        count = min(count, len(self.buffer))
+        for _ in range(count):
+            if self.buffer:
+                out.write(self.buffer.pop(0)["processed"])
+
+    def flush(self, out):
+        """将所有剩余帧写入输出"""
+        for frame_data in self.buffer:
+            out.write(frame_data["processed"])
+        self.buffer.clear()
+
+    def rewrite_recent(self, box: tuple, brand: str, count: int, blur_strength_config, blur_func):
+        """回溯修改最近的帧进行打码"""
+        recent_frames = self.get_recent_frames(count)
+        for frame_data in recent_frames:
+            x1, y1, x2, y2 = box
+            mask = np.zeros((self.height, self.width), dtype=np.uint8)
+            cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
+            default_blur = blur_strength_config.get("default", 51)
+            blur_strength = blur_strength_config.get(brand, default_blur)
+            frame_data["processed"] = blur_func(frame_data["processed"], mask, blur_strength)
+
+
+class BlurExtender:
+    """打码扩展器 - 智能扩展打码，防止闪烁和突兀"""
+
+    def __init__(
+        self,
+        pre_frames: int = 0,
+        post_frames: int = 0,
+        buffer_size: int = 100,
+        min_blur_duration: int = 0,
+        allow_misses: int = 0,
+    ):
+        """
+        Args:
+            pre_frames: 检测到之前提前打码的帧数
+            post_frames: 检测到之后继续打码的帧数
+            buffer_size: 最大缓存的跟踪目标数量
+            min_blur_duration: 最小持续打码帧数（一旦开始至少打码这么多帧）
+            allow_misses: 容忍连续未检测到的帧数（在此期间继续打码）
+        """
+        self.pre_frames = pre_frames
+        self.post_frames = post_frames
+        self.total_extend = pre_frames + post_frames
+        self.min_blur_duration = min_blur_duration
+        self.allow_misses = allow_misses
+
+        # {track_id: {
+        #     "box": (x1,y1,x2,y2),
+        #     "brand": brand,
+        #     "remaining": int,        # post_frames 剩余计数
+        #     "duration": int,         # 已持续打码帧数
+        #     "consecutive_misses": int  # 连续未检测到帧数
+        # }}
+        self.pending_blur = {}
+        self.max_buffer_size = buffer_size
+
+        # 记录首次检测，用于回溯打码
+        # {track_id: {"box": tuple, "brand": str}}
+        self.first_detection = {}
+
+    def add_detection(self, track_id: int, box: tuple, brand: str):
+        """当检测到需要打码的目标时调用，返回是否是首次检测"""
+        is_new = track_id not in self.pending_blur
+
+        if is_new:
+            # 新目标
+            self.pending_blur[track_id] = {
+                "box": box,
+                "brand": brand,
+                "remaining": self.total_extend,
+                "duration": 1,
+                "consecutive_misses": 0,
+            }
+            # 记录首次检测信息用于回溯
+            self.first_detection[track_id] = {"box": box, "brand": brand}
+        else:
+            # 已存在，更新位置并重置计数器
+            self.pending_blur[track_id]["box"] = box
+            self.pending_blur[track_id]["brand"] = brand
+            self.pending_blur[track_id]["remaining"] = self.total_extend
+            self.pending_blur[track_id]["consecutive_misses"] = 0
+            self.pending_blur[track_id]["duration"] += 1
+
+        # 清理过期条目
+        if len(self.pending_blur) > self.max_buffer_size:
+            oldest = min(
+                self.pending_blur.items(),
+                key=lambda x: x[1]["duration"]
+            )
+            del self.pending_blur[oldest[0]]
+
+        return is_new
+
+    def get_retrospective_info(self, track_id: int) -> tuple:
+        """获取首次检测信息用于回溯打码
+
+        Returns:
+            (box, brand, pre_frames) 或 (None, None, 0)
+        """
+        if track_id in self.first_detection:
+            info = self.first_detection[track_id]
+            return info["box"], info["brand"], self.pre_frames
+        return None, None, 0
+
+    def clear_first_detection(self, track_id: int):
+        """清除首次检测标记（只回溯一次）"""
+        if track_id in self.first_detection:
+            del self.first_detection[track_id]
+
+    def update_and_get_blur_list(self, current_boxes: dict) -> list:
+        """
+        更新状态并返回需要打码的目标列表
+
+        Args:
+            current_boxes: 当前帧检测到的所有 {track_id: box}
+
+        Returns:
+            list: [(track_id, box, brand), ...] 需要打码的目标
+        """
+        blur_list = []
+
+        # 1. 处理当前帧检测到的目标（包括不需要打码的）
+        for track_id, box in current_boxes.items():
+            if track_id in self.pending_blur:
+                # 已知目标，更新位置并重置计数
+                self.pending_blur[track_id]["box"] = box
+                self.pending_blur[track_id]["remaining"] = self.total_extend
+                self.pending_blur[track_id]["consecutive_misses"] = 0
+                self.pending_blur[track_id]["duration"] += 1
+                blur_list.append((track_id, box, self.pending_blur[track_id]["brand"]))
+
+        # 2. 处理历史目标（扩展打码 + 容错）
+        to_remove = []
+        for track_id, info in self.pending_blur.items():
+            if track_id in current_boxes:
+                continue  # 已在上面处理
+
+            # 当前帧未检测到此目标
+            info["consecutive_misses"] += 1
+            info["remaining"] -= 1
+
+            # 判断是否应该继续打码
+            should_blur = False
+
+            if info["remaining"] > 0:
+                # post_frames 期间，继续打码
+                should_blur = True
+            elif info["consecutive_misses"] <= self.allow_misses:
+                # 容错期内，继续打码
+                should_blur = True
+            elif info["duration"] < self.min_blur_duration:
+                # 未达到最小持续时间，继续打码
+                should_blur = True
+
+            if should_blur:
+                blur_list.append((track_id, info["box"], info["brand"]))
+            else:
+                to_remove.append(track_id)
+
+        # 3. 清理已过期的目标
+        for track_id in to_remove:
+            del self.pending_blur[track_id]
+
+        return blur_list
+
+    def remove(self, track_id: int):
+        """手动移除跟踪目标"""
+        if track_id in self.pending_blur:
+            del self.pending_blur[track_id]
+
+
 def process_video(
     video_path,
     output_path,
@@ -363,12 +568,20 @@ def process_video(
     use_track=True,
     vote_window=0,  # 0 表示不使用投票
     adaptive_threshold=False,  # 自适应阈值
+    blur_pre_frames=0,  # 前置扩展打码帧数
+    blur_post_frames=0,  # 后置扩展打码帧数
+    min_blur_duration=0,  # 最小持续打码帧数
+    allow_misses=0,  # 容忍连续未检测到的帧数
 ):
     """处理单个视频 (增强版)
 
     Args:
         vote_window: 投票窗口大小，0 表示不使用投票
         adaptive_threshold: 是否使用自适应阈值
+        blur_pre_frames: 回溯打码帧数（检测到后向前回溯这么多帧进行打码）
+        blur_post_frames: 检测到之后继续打码的帧数
+        min_blur_duration: 最小持续打码帧数（防止闪烁）
+        allow_misses: 容忍连续未检测到的帧数（防止突兀中断）
     """
     if blur_strength_config is None:
         blur_strength_config = {"default": 51}
@@ -395,6 +608,19 @@ def process_video(
 
     track_cache = {} if use_track else None
     vote_buffer = VoteBuffer(window_size=vote_window, brands=mask_brands) if vote_window > 0 else None
+    blur_extender = BlurExtender(
+        pre_frames=blur_pre_frames,
+        post_frames=blur_post_frames,
+        min_blur_duration=min_blur_duration,
+        allow_misses=allow_misses,
+    ) if (blur_pre_frames or blur_post_frames or min_blur_duration or allow_misses) else None
+
+    # 帧缓冲区：用于回溯打码
+    frame_buffer = FrameBuffer(
+        size=blur_pre_frames if blur_pre_frames > 0 else 1,
+        width=width,
+        height=height,
+    ) if blur_pre_frames > 0 else None
 
     pbar = tqdm(total=total_frames, desc=f"处理 {video_name}", unit="帧")
 
@@ -519,6 +745,42 @@ def process_video(
                         brand_masks[brand] = np.zeros((height, width), dtype=np.uint8)
                     cv2.rectangle(brand_masks[brand], (x1, y1), (x2, y2), 255, -1)
 
+                    # 添加到扩展打码器，并检查是否首次检测
+                    if blur_extender and use_track:
+                        is_new = blur_extender.add_detection(track_id, (x1, y1, x2, y2), brand)
+
+                        # 首次检测到需要打码的目标，回溯打码
+                        if is_new and frame_buffer and blur_pre_frames > 0:
+                            box, retro_brand, pre_count = blur_extender.get_retrospective_info(track_id)
+                            if pre_count > 0:
+                                frame_buffer.rewrite_recent(
+                                    (x1, y1, x2, y2), brand, pre_count,
+                                    blur_strength_config, apply_blur
+                                )
+                                blur_extender.clear_first_detection(track_id)
+
+        # 处理扩展打码 - 在当前帧检测到的区域之外，对历史区域继续打码
+        if blur_extender and use_track:
+            # 收集当前帧检测到的所有 box
+            current_boxes = {}
+            for result in results:
+                if result.masks is not None and result.boxes.id is not None:
+                    boxes = result.boxes.xyxy.cpu().numpy()
+                    track_ids = result.boxes.id.cpu().numpy().astype(int)
+                    for box, tid in zip(boxes, track_ids):
+                        current_boxes[int(tid)] = tuple(map(int, box))
+
+            # 获取需要扩展打码的列表
+            extended_blurs = blur_extender.update_and_get_blur_list(current_boxes)
+
+            # 对扩展区域进行打码
+            for track_id, box, brand in extended_blurs:
+                if track_id not in current_boxes:  # 只处理当前帧未检测到的（历史区域）
+                    x1, y1, x2, y2 = box
+                    if brand not in brand_masks:
+                        brand_masks[brand] = np.zeros((height, width), dtype=np.uint8)
+                    cv2.rectangle(brand_masks[brand], (x1, y1), (x2, y2), 255, -1)
+
         # 应用模糊
         default_blur = blur_strength_config.get("default", 51)
         for brand, mask in brand_masks.items():
@@ -538,10 +800,29 @@ def process_video(
                 cv2.putText(frame, cls_label, (x1, y2 + 20),
                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 2)
 
-        out.write(frame)
+        # 输出处理后的帧
+        if frame_buffer and blur_pre_frames > 0:
+            # 使用缓冲区：添加当前帧，并写入最早的帧
+            current_frame_number = int(pbar.n)  # 当前帧号
+            current_track_ids = []
+            for result in results:
+                if result.boxes.id is not None:
+                    current_track_ids.extend(result.boxes.id.cpu().numpy().astype(int).tolist())
+
+            frame_buffer.add(frame.copy(), frame.copy(), current_frame_number, current_track_ids)
+            frame_buffer.pop_and_write(out, count=1)  # 写入最早的帧，保持延迟
+        else:
+            # 直接输出
+            out.write(frame)
+
         pbar.update(1)
 
     pbar.close()
+
+    # 刷新缓冲区中剩余的帧
+    if frame_buffer and blur_pre_frames > 0:
+        frame_buffer.flush(out)
+
     cap.release()
     out.release()
 
@@ -585,6 +866,14 @@ def main():
                        help="多帧投票窗口大小 (默认: 5，0 表示禁用)")
     parser.add_argument("--adaptive-threshold", action="store_true",
                        help="启用自适应阈值 (根据投票稳定性动态调整)")
+    parser.add_argument("--blur-pre-frames", type=int, default=3,
+                       help="回溯打码帧数 (默认: 3，检测到后向前回溯打码)")
+    parser.add_argument("--blur-post-frames", type=int, default=5,
+                       help="后置扩展打码帧数 (默认: 5，检测结束后持续打码)")
+    parser.add_argument("--min-blur-duration", type=int, default=0,
+                       help="最小持续打码帧数，防止闪烁 (默认: 15)")
+    parser.add_argument("--allow-misses", type=int, default=5,
+                       help="容忍连续未检测到的帧数，防止突兀中断 (默认: 5)")
 
     args = parser.parse_args()
 
@@ -618,6 +907,17 @@ def main():
     print(f"📊 分类阈值: {args.cls_threshold}")
     if args.adaptive_threshold:
         print(f"🔄 自适应阈值: 启用")
+
+    # 打码策略
+    blur_features = []
+    if args.blur_pre_frames or args.blur_post_frames:
+        blur_features.append(f"扩展: 前{args.blur_pre_frames}+后{args.blur_post_frames}帧")
+    if args.min_blur_duration > 0:
+        blur_features.append(f"最小持续: {args.min_blur_duration}帧")
+    if args.allow_misses > 0:
+        blur_features.append(f"容错: {args.allow_misses}帧")
+    if blur_features:
+        print(f"🎬 打码策略: {', '.join(blur_features)}")
     print("=" * 60)
 
     os.makedirs(args.output_path, exist_ok=True)
@@ -687,6 +987,10 @@ def main():
             not args.no_track,
             args.vote_window,
             args.adaptive_threshold,
+            args.blur_pre_frames,
+            args.blur_post_frames,
+            args.min_blur_duration,
+            args.allow_misses,
         )
 
     print("\n✅ 全部处理完成!")
