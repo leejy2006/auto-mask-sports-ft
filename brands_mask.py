@@ -33,6 +33,7 @@ from ultralytics import YOLO
 from pathlib import Path
 from tqdm import tqdm
 from PIL import Image
+from collections import defaultdict
 
 
 # 默认配置文件路径

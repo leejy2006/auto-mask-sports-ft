@@ -53,5 +53,9 @@ output/
 # Logs
 *.log
 
+eval_output/
+*.mp4
+.claude/
+
 # Config with sensitive paths (keep template)
 # default.json  # Uncomment if you don't want to track config

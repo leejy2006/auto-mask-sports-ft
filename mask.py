@@ -332,18 +332,41 @@ def main():
     seg_model = YOLO(args.ad_seg_model_path)
     print("✅ YOLO 模型加载成功")
 
-    # 加载类别列表
-    print("\n📋 加载类别列表...")
-    classes = load_classes_list(args.ad_cls_model_path)
-    print(f"✅ 共 {len(classes)} 个类别: {classes}")
-
     # 加载 CNN 分类模型
     print("\n📦 加载 CNN 分类模型...")
     if not os.path.exists(args.ad_cls_model_path):
         print(f"❌ 模型不存在: {args.ad_cls_model_path}")
         return
+
+    # 从检查点中自动检测类别数
+    checkpoint = torch.load(args.ad_cls_model_path, map_location=device)
+    if "backbone.fc.4.weight" in checkpoint:
+        num_classes_in_checkpoint = checkpoint["backbone.fc.4.weight"].shape[0]
+        print(f"🔍 检测到模型有 {num_classes_in_checkpoint} 个类别")
+    else:
+        print("⚠️  无法从检查点检测类别数，使用 classes-list.txt")
+        num_classes_in_checkpoint = None
+
+    # 加载类别列表
+    print("\n📋 加载类别列表...")
+    classes = load_classes_list(args.ad_cls_model_path)
+
+    # 验证类别数是否匹配
+    if num_classes_in_checkpoint is not None:
+        if len(classes) != num_classes_in_checkpoint:
+            print(f"⚠️  警告: classes-list.txt 有 {len(classes)} 个类别，但模型有 {num_classes_in_checkpoint} 个")
+            print(f"   使用模型的实际类别数 ({num_classes_in_checkpoint})")
+            # 截断或填充类别列表以匹配模型
+            if len(classes) > num_classes_in_checkpoint:
+                classes = classes[:num_classes_in_checkpoint]
+            else:
+                classes.extend([f"class_{i}" for i in range(len(classes), num_classes_in_checkpoint)])
+
+    print(f"✅ 共 {len(classes)} 个类别: {classes}")
+
+    # 创建模型并加载权重
     cls_model = AdClassifier(num_classes=len(classes)).to(device)
-    cls_model.load_state_dict(torch.load(args.ad_cls_model_path, map_location=device))
+    cls_model.load_state_dict(checkpoint)
     cls_model.eval()
     print("✅ CNN 模型加载成功")
 
