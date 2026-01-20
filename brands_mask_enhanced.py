@@ -162,6 +162,309 @@ def load_all_brand_classifiers(model_dirs: list, device: torch.device) -> dict:
     return classifiers
 
 
+def calculate_iou(box1, box2):
+    """计算两个框的 IoU"""
+    x1_1, y1_1, x2_1, y2_1 = box1
+    x1_2, y1_2, x2_2, y2_2 = box2
+
+    xx1 = max(x1_1, x1_2)
+    yy1 = max(y1_1, y1_2)
+    xx2 = min(x2_1, x2_2)
+    yy2 = min(y2_1, y2_2)
+
+    w = max(0, xx2 - xx1)
+    h = max(0, yy2 - yy1)
+    inter = w * h
+
+    area1 = (x2_1 - x1_1) * (y2_1 - y1_1)
+    area2 = (x2_2 - x1_2) * (y2_2 - y1_2)
+
+    union = area1 + area2 - inter
+    return inter / union if union > 0 else 0
+
+
+class TemporalConsistencyFixer:
+    """时序一致性修复器 - 用于修复短时漏检"""
+
+    def __init__(self, max_missing=2, iou_thresh=0.4, max_displacement=50, transform=None, device=None):
+        self.max_missing = max_missing
+        self.iou_thresh = iou_thresh
+        self.max_displacement = max_displacement  # 最大位移限制（像素）
+        self.transform = transform
+        self.device = device
+        self.buffer = deque()
+        self.ready_buffer = deque()
+        # 记录已填充的间隙，避免重复填充
+        # key: (start_frame_idx, end_frame_idx, track_id)
+        self.filled_gaps = set()
+        # 统计补偿的检测框数量
+        self.compensated_count = 0
+
+    def add(self, frame, jersey_detections, board_detections=None, frame_idx=0):
+        """
+        添加帧和检测结果
+        jersey_detections: list of (track_id, box, conf, ad_tensor, cls_id) - 球衣广告，需要时序补偿
+        board_detections: list of (track_id, box, conf, ad_tensor, cls_id) - 场边广告，不参与补偿
+        """
+        if board_detections is None:
+            board_detections = []
+            
+        frame_data = {
+            "frame": frame.copy(),  # 复制帧以防止修改
+            "detections": list(jersey_detections),  # 只有球衣广告参与补偿
+            "board_ads": list(board_detections),  # 场边广告直接保留
+            "processed": False,
+            "frame_idx": frame_idx,  # 添加全局帧索引
+        }
+        self.buffer.append(frame_data)
+        self._process()
+
+    def _process(self):
+        # 只处理最新加入的帧
+        if len(self.buffer) < 2:
+            # 释放安全帧
+            while len(self.buffer) > self.max_missing + 1:
+                self.ready_buffer.append(self.buffer.popleft())
+            return
+
+        newest_idx = len(self.buffer) - 1
+        newest = self.buffer[newest_idx]
+
+        # 尝试回溯匹配
+        for gap in range(1, self.max_missing + 1):
+            prev_idx = newest_idx - (gap + 1)
+            if prev_idx < 0:
+                continue
+
+            prev = self.buffer[prev_idx]
+            self._match_and_fill(
+                prev["detections"],
+                newest["detections"],
+                prev_idx,
+                newest_idx,
+            )
+
+        # 释放安全帧
+        # 只要 buffer 长度 > max_missing + 1，最前面的帧就是安全的
+        while len(self.buffer) > self.max_missing + 1:
+            released = self.buffer.popleft()
+            self.ready_buffer.append(released)
+            # 清理过期的 filled_gaps 记录
+            self._cleanup_filled_gaps(released["frame_idx"])
+
+    def _cleanup_filled_gaps(self, released_frame_idx):
+        """清理已释放帧相关的填充记录"""
+        to_remove = set()
+        for gap_key in self.filled_gaps:
+            start_idx, end_idx, track_id = gap_key
+            if start_idx <= released_frame_idx:
+                to_remove.add(gap_key)
+        self.filled_gaps -= to_remove
+
+    def _match_and_fill(self, prev_dets, curr_dets, start_idx, end_idx):
+        """匹配前后帧的检测框并填充中间帧"""
+        prev_frame_idx = self.buffer[start_idx]["frame_idx"]
+        curr_frame_idx = self.buffer[end_idx]["frame_idx"]
+        
+        # DEBUG: 针对特定帧范围打印日志
+        debug_range = (420, 425)
+        is_debug_frame = (debug_range[0] <= prev_frame_idx <= debug_range[1]) or \
+                         (debug_range[0] <= curr_frame_idx <= debug_range[1])
+        
+        if is_debug_frame:
+            print(f"\n🔍 [DEBUG] 尝试匹配帧 {prev_frame_idx} -> {curr_frame_idx}")
+            print(f"   - Prev ({prev_frame_idx}): {len(prev_dets)} boxes")
+            print(f"   - Curr ({curr_frame_idx}): {len(curr_dets)} boxes")
+
+        # 记录已匹配的检测，避免一对多匹配
+        matched_prev = set()
+        matched_curr = set()
+        
+        for p_idx, p_det in enumerate(prev_dets):
+            if p_idx in matched_prev:
+                continue
+                
+            p_id, p_box = p_det[0], p_det[1]
+            best_match_idx = None
+            best_match_score = -1
+            
+            for c_idx, c_det in enumerate(curr_dets):
+                if c_idx in matched_curr:
+                    continue
+                    
+                c_id, c_box = c_det[0], c_det[1]
+
+                # 计算中心点位移
+                p_cx, p_cy = (p_box[0] + p_box[2]) / 2, (p_box[1] + p_box[3]) / 2
+                c_cx, c_cy = (c_box[0] + c_box[2]) / 2, (c_box[1] + c_box[3]) / 2
+                displacement = ((p_cx - c_cx) ** 2 + (p_cy - c_cy) ** 2) ** 0.5
+
+                # 位移过大，跳过（无论 ID 是否匹配）
+                if is_debug_frame:
+                    print(f"     >> 检查 Prev Box {p_idx} vs Curr Box {c_idx}")
+                    print(f"        Disp: {displacement:.2f} (Limit: {self.max_displacement})")
+                
+                if self.max_displacement > 0 and displacement > self.max_displacement:
+                    if is_debug_frame: print("        ❌ 位移过大")
+                    continue
+
+                # 计算 IoU
+                iou = calculate_iou(p_box, c_box)
+                if is_debug_frame:
+                    print(f"        IoU: {iou:.2f} (Thresh: {self.iou_thresh})")
+                
+                # IoU 必须满足阈值
+                if iou < self.iou_thresh:
+                    if is_debug_frame: print("        ❌ IoU 过低")
+                    continue
+                
+                # 综合评分：IoU 越高越好，位移越小越好
+                # 归一化位移分数 (0-1，越小越好)
+                disp_score = 1.0 - (displacement / self.max_displacement) if self.max_displacement > 0 else 1.0
+                # 综合分数 = IoU * 0.6 + 位移分数 * 0.4
+                combined_score = iou * 0.6 + disp_score * 0.4
+                
+                # ID 匹配有额外加分
+                if (p_id == c_id) and (p_id != -1) and (p_id >= 0):
+                    combined_score += 0.5  # ID 匹配加分
+                
+                if is_debug_frame:
+                    print(f"        ✅ 匹配候选! Score: {combined_score:.2f}")
+
+                if combined_score > best_match_score:
+                    best_match_idx = c_idx
+                    best_match_score = combined_score
+
+            # 如果找到匹配，填充中间帧
+            if best_match_idx is not None:
+                c_det = curr_dets[best_match_idx]
+                
+                # 检查是否已经填充过这个间隙
+                gap_key = (start_idx, end_idx, p_id)
+                if gap_key not in self.filled_gaps:
+                    if is_debug_frame:
+                        print(f"        🚀 执行补帧: Gap {start_idx}->{end_idx}, ID: {p_id}")
+                    self._fill_intermediates(p_det, c_det, start_idx, end_idx)
+                    self.filled_gaps.add(gap_key)
+                else:
+                    if is_debug_frame:
+                        print(f"        ⚠️ 跳过已填充的 Gap: {gap_key}")
+                
+                matched_prev.add(p_idx)
+                matched_curr.add(best_match_idx)
+
+    def _fill_intermediates(self, start_det, end_det, start_idx_in_buffer, end_idx_in_buffer):
+        """填充中间帧的检测框"""
+        steps = end_idx_in_buffer - start_idx_in_buffer
+        if steps <= 1:
+            return  # 没有中间帧需要填充
+            
+        s_box = start_det[1]
+        e_box = end_det[1]
+        track_id = start_det[0]  # 使用之前的 ID
+
+        for i in range(1, steps):
+            buf_idx = start_idx_in_buffer + i
+            frame_data = self.buffer[buf_idx]
+            curr_frame_idx = frame_data.get("frame_idx", -1)
+            
+            # DEBUG: 检查 422 帧
+            is_debug_fill = (curr_frame_idx == 422)
+
+            ratio = i / steps
+            interp_box = self._interpolate_box(s_box, e_box, ratio)
+
+            # 检查是否已有相同 track_id 的检测（避免重复）
+            has_same_track = False
+            if is_debug_fill:
+                print(f"        [Fill 422] 检查现有检测 (Total: {len(frame_data['detections'])})")
+            
+            # 计算补帧框的中心点
+            ix1, iy1, ix2, iy2 = interp_box
+            icx, icy = (ix1 + ix2) / 2, (iy1 + iy2) / 2
+
+            for d_i, existing in enumerate(frame_data['detections']):
+                ex_box = existing[1]
+                
+                # 计算 IoU
+                iou = calculate_iou(interp_box, ex_box)
+                
+                # 计算中心点距离
+                ex1, ey1, ex2, ey2 = map(float, ex_box)
+                ecx, ecy = (ex1 + ex2) / 2, (ey1 + ey2) / 2
+                dist = ((icx - ecx) ** 2 + (icy - ecy) ** 2) ** 0.5
+                
+                if is_debug_fill:
+                     print(f"          Existing[{d_i}]: ID={existing[0]} IoU={iou:.2f} Dist={dist:.1f}")
+
+                # 判定重复的标准 (不再依赖 ID):
+                # 1. IoU 较高 (> 0.6) - 说明位置基本重合
+                # 2. 或者中心点非常接近 (< 30px) 且有一定重叠 (> 0.3) - 防止小框重叠度计算偏低
+                is_duplicate = False
+                reason = ""
+                
+                if iou > 0.6:
+                    is_duplicate = True
+                    reason = f"IoU {iou:.2f} > 0.6"
+                elif dist < 30 and iou > 0.3:
+                    is_duplicate = True
+                    reason = f"Dist {dist:.1f} < 30 & IoU {iou:.2f} > 0.3"
+
+                if is_duplicate:
+                    has_same_track = True
+                    if is_debug_fill:
+                        print(f"        [Fill 422] ❌ 跳过: 检测到重复 ({reason})")
+                    break
+
+            if not has_same_track:
+                # 生成补间检测
+                x1, y1, x2, y2 = map(int, interp_box)
+                h, w = frame_data["frame"].shape[:2]
+                x1 = max(0, x1); y1 = max(0, y1)
+                x2 = min(w, x2); y2 = min(h, y2)
+
+                if (x2 - x1) < 5 or (y2 - y1) < 5:
+                    if is_debug_fill:
+                         print(f"        [Fill 422] ❌ 跳过: 框太小 {x2-x1}x{y2-y1}")
+                    continue
+                
+                if is_debug_fill:
+                    print(f"        [Fill 422] ✅ 成功插入补帧框: {x1},{y1},{x2},{y2}")
+
+                # 裁剪图像并转 tensor
+                ad_patch = frame_data["frame"][y1:y2, x1:x2]
+                if ad_patch.size == 0:
+                    continue
+
+                if self.transform is not None:
+                    ad_pil = cv2.cvtColor(ad_patch, cv2.COLOR_BGR2RGB)
+                    ad_tensor = self.transform(Image.fromarray(ad_pil))
+                    if self.device:
+                        ad_tensor = ad_tensor.to(self.device)
+                else:
+                    ad_tensor = None
+
+                # 构造检测结果: (track_id, box, conf, tensor, cls_id, is_compensated)
+                # 保留 start_det 的额外信息 (如 class_id)
+                cls_id = start_det[4] if len(start_det) > 4 else -1
+                new_det = (track_id, (x1, y1, x2, y2), 0.5, ad_tensor, cls_id, True)  # 最后一个 True 表示是补偿的
+                self.compensated_count += 1
+                frame_data["detections"].append(new_det)
+
+    def _interpolate_box(self, b1, b2, ratio):
+        return tuple(b1[i] + (b2[i] - b1[i]) * ratio for i in range(4))
+
+    def get_ready(self):
+        res = []
+        while self.ready_buffer:
+            res.append(self.ready_buffer.popleft())
+        return res
+
+    def finish(self):
+        while self.buffer:
+            self.ready_buffer.append(self.buffer.popleft())
+
+
 class VoteBuffer:
     """多帧投票缓冲区 - 用于时序平滑"""
 
@@ -381,6 +684,9 @@ def process_video(
     vote_window=0,
     adaptive_threshold=False,
     yolo_only=False,
+    max_missing_frames=2,
+    iou_threshold=0.4,
+    max_displacement=50,
 ):
     """处理单个视频 (增强版)"""
     if blur_strength_config is None:
@@ -403,9 +709,11 @@ def process_video(
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     out = cv2.VideoWriter(output_file, fourcc, fps, (width, height))
 
-    masked_count = 0
-    total_ads = 0
-    classify_count = 0
+    stats = {
+        "masked_count": 0,
+        "total_ads": 0,
+        "classify_count": 0,
+    }
 
     track_cache = {} if use_track else None
     vote_buffer = (
@@ -414,115 +722,91 @@ def process_video(
         else None
     )
 
+    # 初始化时序修复器
+    consistency_fixer = TemporalConsistencyFixer(
+        max_missing=max_missing_frames,
+        iou_thresh=iou_threshold,
+        max_displacement=max_displacement,
+        transform=transform,
+        device=device,
+    )
+
     pbar = tqdm(total=total_frames, desc=f"处理 {video_name}", unit="帧")
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        if use_track:
-            results = seg_model.track(
-                frame,
-                conf=conf_threshold,
-                persist=True,
-                verbose=False,
-            )
-        else:
-            results = seg_model(frame, conf=conf_threshold, verbose=False)
-
+    def process_and_write_frame(frame_data):
+        frame = frame_data["frame"]
+        jersey_detections = frame_data["detections"]  # 球衣广告（可能包含补偿的）
+        board_detections = frame_data.get("board_ads", [])  # 场边广告（原始检测）
+        
+        # 合并所有检测
+        all_detections = list(board_detections) + list(jersey_detections)
+        
+        ad_tensors_list = []
+        valid_indices = []
         brand_masks = {}
         debug_annotations = []
-        new_detections = []
+        
+        # 1. 收集 detection 并处理无需分类的 (YOLO Only / Board Ad)
+        # detections items: (track_id, box, conf, ad_tensor, cls_id, is_compensated)
+        for i, det in enumerate(all_detections):
+            track_id, box, conf, ad_tensor = det[:4]
+            cls_id = det[4] if len(det) > 4 else -1
+            is_compensated = det[5] if len(det) > 5 else False
+            x1, y1, x2, y2 = map(int, box)
+            
+            stats["total_ads"] += 1
 
-        for result in results:
-            if result.masks is None:
+            if yolo_only:
+                stats["masked_count"] += 1
+                if debug:
+                    debug_annotations.append({
+                        "box": box, "seg_conf": conf, "brand": "YOLO",
+                        "cls_conf": 1.0, "stability": 0.0, "is_compensated": is_compensated
+                    })
+                if "yolo" not in brand_masks:
+                    brand_masks["yolo"] = np.zeros((height, width), dtype=np.uint8)
+                cv2.rectangle(brand_masks["yolo"], (x1, y1), (x2, y2), 255, -1)
                 continue
+            
+            if cls_id == 0:  # Board Ad
+                stats["masked_count"] += 1
+                if debug:
+                    debug_annotations.append({
+                        "box": box, "seg_conf": conf, "brand": "BOARD_AD",
+                        "cls_conf": 1.0, "stability": 0.0, "is_compensated": is_compensated
+                    })
+                if "board_ad" not in brand_masks:
+                    brand_masks["board_ad"] = np.zeros((height, width), dtype=np.uint8)
+                cv2.rectangle(brand_masks["board_ad"], (x1, y1), (x2, y2), 255, -1)
+                continue
+            
+            if ad_tensor is not None:
+                ad_tensors_list.append(ad_tensor)
+                valid_indices.append(i)
+            elif debug:
+                # 如果没有 tensor (可能是框太小)，在 debug 模式下也显示出来
+                debug_annotations.append({
+                    "box": box, "seg_conf": conf, "brand": "Invalid",
+                    "cls_conf": 0.0, "stability": 0.0, 
+                    "is_compensated": is_compensated
+                })
 
-            masks_data = result.masks.data.cpu().numpy()
-            boxes = result.boxes.xyxy.cpu().numpy()
-            confs = result.boxes.conf.cpu().numpy()
-            classes = (
-                result.boxes.cls.cpu().numpy() if result.boxes.cls is not None else []
-            )
-
-            if use_track and result.boxes.id is not None:
-                current_track_ids = result.boxes.id.cpu().numpy().astype(int)
-            else:
-                current_track_ids = None
-
-            for idx, (mask_raw, box, conf, cls_id) in enumerate(
-                zip(masks_data, boxes, confs, classes)
-            ):
-                track_id = (
-                    current_track_ids[idx] if current_track_ids is not None else idx
-                )
-                total_ads += 1
-                x1, y1, x2, y2 = map(int, box)
-
-                if yolo_only:
-                    masked_count += 1
-                    if debug:
-                        debug_annotations.append(
-                            {
-                                "box": (x1, y1, x2, y2),
-                                "seg_conf": conf,
-                                "brand": "YOLO",
-                                "cls_conf": 1.0,
-                                "stability": 0.0,
-                            }
-                        )
-                    if "yolo" not in brand_masks:
-                        brand_masks["yolo"] = np.zeros((height, width), dtype=np.uint8)
-                    cv2.rectangle(brand_masks["yolo"], (x1, y1), (x2, y2), 255, -1)
-                    continue
-
-                ad_patch = frame[y1:y2, x1:x2]
-                if ad_patch.size == 0:
-                    continue
-
-                cls_name = (
-                    "board_ad"
-                    if cls_id == 0
-                    else ("jersey_ad" if cls_id == 1 else "unknown")
-                )
-
-                if cls_id == 0:
-                    if debug:
-                        debug_annotations.append(
-                            {
-                                "box": (x1, y1, x2, y2),
-                                "seg_conf": conf,
-                                "brand": f"BOARD_AD",
-                                "cls_conf": 1.0,
-                                "stability": 0.0,
-                            }
-                        )
-                    masked_count += 1
-                    if "board_ad" not in brand_masks:
-                        brand_masks["board_ad"] = np.zeros(
-                            (height, width), dtype=np.uint8
-                        )
-                    cv2.rectangle(brand_masks["board_ad"], (x1, y1), (x2, y2), 255, -1)
-                else:
-                    ad_pil = cv2.cvtColor(ad_patch, cv2.COLOR_BGR2RGB)
-                    ad_tensor = transform(Image.fromarray(ad_pil))
-                    new_detections.append((track_id, (x1, y1, x2, y2), conf, ad_tensor))
-
-        if new_detections:
-            ad_tensors = torch.stack([d[3] for d in new_detections]).to(device)
+        # 2. 批量分类
+        if ad_tensors_list:
+            # 确保所有张量都在同一设备上
+            ad_tensors_list = [t.to(device) for t in ad_tensors_list]
+            ad_tensors = torch.stack(ad_tensors_list)
             classifications = classify_batch_with_binary_classifiers(
                 ad_tensors, classifiers, mask_brands, cls_threshold
             )
-            classify_count += len(new_detections)
+            stats["classify_count"] += len(ad_tensors_list)
 
-            for (track_id, box, conf, _), (brand, cls_conf_val) in zip(
-                new_detections, classifications
-            ):
-                x1, y1, x2, y2 = box
-
-                if track_cache is not None:
-                    track_cache[track_id] = (brand, cls_conf_val)
+            for idx_in_list, (brand, cls_conf_val) in enumerate(classifications):
+                orig_idx = valid_indices[idx_in_list]
+                det = all_detections[orig_idx]
+                track_id, box, conf = det[:3]
+                is_compensated = det[5] if len(det) > 5 else False
+                x1, y1, x2, y2 = map(int, box)
 
                 stability = 0.0
                 if vote_buffer:
@@ -534,69 +818,127 @@ def process_video(
                         brand, cls_conf_val = voted_brand, voted_conf
 
                 if debug:
-                    debug_annotations.append(
-                        {
-                            "box": box,
-                            "seg_conf": conf,
-                            "brand": brand,
-                            "cls_conf": cls_conf_val,
-                            "stability": stability,
-                        }
-                    )
+                    debug_annotations.append({
+                        "box": box, "seg_conf": conf, "brand": brand,
+                        "cls_conf": cls_conf_val, "stability": stability,
+                        "is_compensated": is_compensated
+                    })
 
                 if brand.lower() in [b.lower() for b in mask_brands]:
-                    masked_count += 1
+                    stats["masked_count"] += 1
                     if brand not in brand_masks:
                         brand_masks[brand] = np.zeros((height, width), dtype=np.uint8)
                     cv2.rectangle(brand_masks[brand], (x1, y1), (x2, y2), 255, -1)
 
+        # 3. 模糊处理
         default_blur = blur_strength_config.get("default", 51)
         for brand, mask in brand_masks.items():
             if np.any(mask):
                 blur_strength = blur_strength_config.get(brand, default_blur)
                 frame = apply_blur(frame, mask, blur_strength)
 
+        # 4. Debug 绘制 / 写入
         if debug:
             frame_number = int(pbar.n)
             cv2.putText(
-                frame,
-                f"Frame: {frame_number}",
-                (20, 40),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                1.0,
-                (255, 255, 255),
-                2,
+                frame, f"Frame: {frame_number}", (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2
             )
-
             for ann in debug_annotations:
-                x1, y1, x2, y2 = ann["box"]
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                ax1, ay1, ax2, ay2 = map(int, ann["box"])
+                is_comp = ann.get("is_compensated", False)
+                
+                # 补偿的框用橙色，普通框用绿色
+                box_color = (0, 165, 255) if is_comp else (0, 255, 0)  # BGR: 橙色 vs 绿色
+                box_thickness = 3 if is_comp else 2
+                
+                cv2.rectangle(frame, (ax1, ay1), (ax2, ay2), box_color, box_thickness)
+                
+                # 添加 COMP 标记
+                if is_comp:
+                    cv2.putText(frame, "COMP", (ax1, ay1 - 30),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 165, 255), 2)
+                
                 seg_label = f"SEG: {ann['seg_conf']:.2f}"
-                cv2.putText(
-                    frame,
-                    seg_label,
-                    (x1, y1 - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    (0, 255, 0),
-                    2,
-                )
+                cv2.putText(frame, seg_label, (ax1, ay1 - 10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, box_color, 2)
                 stability = ann.get("stability", 0.0)
-                cls_label = (
-                    f"{ann['brand']} ({ann['cls_conf']:.2f}) STB:{stability:.2f}"
-                )
-                cv2.putText(
-                    frame,
-                    cls_label,
-                    (x1, y2 + 20),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    (0, 165, 255),
-                    2,
-                )
+                cls_label = f"{ann['brand']} ({ann['cls_conf']:.2f}) STB:{stability:.2f}"
+                cv2.putText(frame, cls_label, (ax1, ay2 + 20),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, box_color, 2)
 
         out.write(frame)
         pbar.update(1)
+
+    # 主循环
+    frame_idx = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        if use_track:
+            results = seg_model.track(
+                frame, conf=conf_threshold, persist=True, verbose=False
+            )
+        else:
+            results = seg_model(frame, conf=conf_threshold, verbose=False)
+
+        current_detections = []
+        for result in results:
+            if result.boxes is None:
+                continue
+
+            boxes = result.boxes.xyxy.cpu().numpy()
+            confs = result.boxes.conf.cpu().numpy()
+            classes = (
+                result.boxes.cls.cpu().numpy()
+                if result.boxes.cls is not None
+                else []
+            )
+            track_ids = (
+                result.boxes.id.cpu().numpy().astype(int)
+                if result.boxes.id is not None
+                else None
+            )
+
+            for i, box in enumerate(boxes):
+                track_id = track_ids[i] if track_ids is not None else i
+                conf = confs[i]
+                cls_id = int(classes[i]) if len(classes) > i else -1
+                
+                x1, y1, x2, y2 = map(int, box)
+                
+                ad_tensor = None
+                # Create tensor if needed
+                if not yolo_only and cls_id != 0:
+                    ad_patch = frame[y1:y2, x1:x2]
+                    if ad_patch.size > 0:
+                        ad_pil = cv2.cvtColor(ad_patch, cv2.COLOR_BGR2RGB)
+                        ad_tensor = transform(Image.fromarray(ad_pil))
+                
+                current_detections.append((track_id, box, conf, ad_tensor, cls_id))
+
+        # 分离 board ads 和 jersey ads
+        # board ads 不参与时序补偿，直接添加到当前帧
+        # jersey ads 通过 consistency_fixer 进行时序补偿
+        board_ads = [det for det in current_detections if det[4] == 0]  # cls_id == 0
+        jersey_ads = [det for det in current_detections if det[4] != 0]  # cls_id != 0
+        
+        # 只对球衣广告进行时序补偿，board ads 直接保留
+        consistency_fixer.add(frame, jersey_ads, board_ads, frame_idx=frame_idx)
+        
+        ready_frames = consistency_fixer.get_ready()
+        for frame_data in ready_frames:
+            process_and_write_frame(frame_data)
+        
+        frame_idx += 1
+
+    # Flush
+    consistency_fixer.finish()
+    ready_frames = consistency_fixer.get_ready()
+    for frame_data in ready_frames:
+        process_and_write_frame(frame_data)
 
     pbar.close()
     cap.release()
@@ -605,12 +947,17 @@ def process_video(
     merge_audio_ffmpeg(output_file, video_path, output_file)
 
     cache_hit_rate = (
-        ((total_ads - classify_count) / total_ads * 100) if total_ads > 0 else 0
+        ((stats["total_ads"] - stats["classify_count"]) / stats["total_ads"] * 100)
+        if stats["total_ads"] > 0
+        else 0
     )
-    print(f"✅ {video_name}: 检测 {total_ads} 个广告, 打码 {masked_count} 个目标品牌")
+    print(f"✅ {video_name}: 检测 {stats['total_ads']} 个广告, 打码 {stats['masked_count']} 个目标品牌")
     if vote_buffer:
         print(f"   🗳️  投票窗口: {vote_window} 帧")
-    print(f"   🚀 跟踪优化: 分类 {classify_count} 次 (缓存命中 {cache_hit_rate:.1f}%)")
+    print(f"   🚀 跟踪优化: 分类 {stats['classify_count']} 次 (缓存命中 {cache_hit_rate:.1f}%)")
+    print(f"   ⏱️  时序补偿: Max Gap {max_missing_frames}, IoU {iou_threshold}")
+    if consistency_fixer.compensated_count > 0:
+        print(f"   🔧 补偿检测: {consistency_fixer.compensated_count} 个框被时序补偿修复")
     print(f"   输出: {output_file}")
     return True
 
@@ -673,6 +1020,24 @@ def main():
         "--adaptive-threshold",
         action="store_true",
         help="启用自适应阈值 (根据投票稳定性动态调整)",
+    )
+    parser.add_argument(
+        "--max-missing-frames",
+        type=int,
+        default=1,
+        help="允许目标连续缺失的最大帧数 (默认: 2)",
+    )
+    parser.add_argument(
+        "--iou-threshold",
+        type=float,
+        default=0.3,
+        help="时序补偿的 IoU 阈值 (默认: 0.8)",
+    )
+    parser.add_argument(
+        "--max-displacement",
+        type=float,
+        default=50,
+        help="时序补偿的最大位移限制(像素), 0表示不限制 (默认: 30)",
     )
 
     args = parser.parse_args()
@@ -799,6 +1164,9 @@ def main():
             args.vote_window,
             args.adaptive_threshold,
             args.yolo_only,
+            args.max_missing_frames,
+            args.iou_threshold,
+            args.max_displacement,
         )
 
     print("\n✅ 全部处理完成!")
