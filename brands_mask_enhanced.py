@@ -1,21 +1,24 @@
 """
 brands_mask_enhanced.py - 增强版视频广告打码工具
 
-新增功能:
-    1. 多帧投票机制 - 通过时序平滑提高分类稳定性
-    2. 自适应阈值 - 根据置信度动态调整阈值
-    3. 多尺度采样 - 对同一区域多次采样提高准确率
-    4. 分类结果缓存 - 更智能的缓存更新策略
+核心功能:
+    1. YOLO 分割模型 - 检测视频中的广告区域（球衣广告、场边广告）
+    2. CNN 二分类器 - 对检测到的广告进行品牌分类
+    3. 多帧投票机制 - 通过时序平滑提高分类稳定性
+    4. 时序补偿修复 - 自动修复短时漏检，减少闪烁
 
 用法:
     # 基础使用
     python brands_mask_enhanced.py --videos video.mp4
 
     # 启用多帧投票 (推荐)
-    python brands_mask_enhanced.py --videos video.mp4 --vote-window 5
+    python brands_mask_enhanced.py --videos video.mp4 --vote-window 11
 
     # 降低分类阈值 + 多帧投票
-    python brands_mask_enhanced.py --videos video.mp4 --cls-threshold 0.7 --vote-window 5
+    python brands_mask_enhanced.py --videos video.mp4 --cls-threshold 0.3 --vote-window 11
+
+    # 调试模式 (显示检测框和分类结果)
+    python brands_mask_enhanced.py --videos video.mp4 --debug
 """
 
 import argparse
@@ -263,19 +266,6 @@ class TemporalConsistencyFixer:
 
     def _match_and_fill(self, prev_dets, curr_dets, start_idx, end_idx):
         """匹配前后帧的检测框并填充中间帧"""
-        prev_frame_idx = self.buffer[start_idx]["frame_idx"]
-        curr_frame_idx = self.buffer[end_idx]["frame_idx"]
-        
-        # DEBUG: 针对特定帧范围打印日志
-        debug_range = (420, 425)
-        is_debug_frame = (debug_range[0] <= prev_frame_idx <= debug_range[1]) or \
-                         (debug_range[0] <= curr_frame_idx <= debug_range[1])
-        
-        if is_debug_frame:
-            print(f"\n🔍 [DEBUG] 尝试匹配帧 {prev_frame_idx} -> {curr_frame_idx}")
-            print(f"   - Prev ({prev_frame_idx}): {len(prev_dets)} boxes")
-            print(f"   - Curr ({curr_frame_idx}): {len(curr_dets)} boxes")
-
         # 记录已匹配的检测，避免一对多匹配
         matched_prev = set()
         matched_curr = set()
@@ -300,22 +290,14 @@ class TemporalConsistencyFixer:
                 displacement = ((p_cx - c_cx) ** 2 + (p_cy - c_cy) ** 2) ** 0.5
 
                 # 位移过大，跳过（无论 ID 是否匹配）
-                if is_debug_frame:
-                    print(f"     >> 检查 Prev Box {p_idx} vs Curr Box {c_idx}")
-                    print(f"        Disp: {displacement:.2f} (Limit: {self.max_displacement})")
-                
                 if self.max_displacement > 0 and displacement > self.max_displacement:
-                    if is_debug_frame: print("        ❌ 位移过大")
                     continue
 
                 # 计算 IoU
                 iou = calculate_iou(p_box, c_box)
-                if is_debug_frame:
-                    print(f"        IoU: {iou:.2f} (Thresh: {self.iou_thresh})")
-                
+
                 # IoU 必须满足阈值
                 if iou < self.iou_thresh:
-                    if is_debug_frame: print("        ❌ IoU 过低")
                     continue
                 
                 # 综合评分：IoU 越高越好，位移越小越好
@@ -327,9 +309,6 @@ class TemporalConsistencyFixer:
                 # ID 匹配有额外加分
                 if (p_id == c_id) and (p_id != -1) and (p_id >= 0):
                     combined_score += 0.5  # ID 匹配加分
-                
-                if is_debug_frame:
-                    print(f"        ✅ 匹配候选! Score: {combined_score:.2f}")
 
                 if combined_score > best_match_score:
                     best_match_idx = c_idx
@@ -342,14 +321,9 @@ class TemporalConsistencyFixer:
                 # 检查是否已经填充过这个间隙
                 gap_key = (start_idx, end_idx, p_id)
                 if gap_key not in self.filled_gaps:
-                    if is_debug_frame:
-                        print(f"        🚀 执行补帧: Gap {start_idx}->{end_idx}, ID: {p_id}")
                     self._fill_intermediates(p_det, c_det, start_idx, end_idx)
                     self.filled_gaps.add(gap_key)
-                else:
-                    if is_debug_frame:
-                        print(f"        ⚠️ 跳过已填充的 Gap: {gap_key}")
-                
+
                 matched_prev.add(p_idx)
                 matched_curr.add(best_match_idx)
 
@@ -366,54 +340,40 @@ class TemporalConsistencyFixer:
         for i in range(1, steps):
             buf_idx = start_idx_in_buffer + i
             frame_data = self.buffer[buf_idx]
-            curr_frame_idx = frame_data.get("frame_idx", -1)
-            
-            # DEBUG: 检查 422 帧
-            is_debug_fill = (curr_frame_idx == 422)
 
             ratio = i / steps
             interp_box = self._interpolate_box(s_box, e_box, ratio)
 
             # 检查是否已有相同 track_id 的检测（避免重复）
             has_same_track = False
-            if is_debug_fill:
-                print(f"        [Fill 422] 检查现有检测 (Total: {len(frame_data['detections'])})")
-            
+
             # 计算补帧框的中心点
             ix1, iy1, ix2, iy2 = interp_box
             icx, icy = (ix1 + ix2) / 2, (iy1 + iy2) / 2
 
             for d_i, existing in enumerate(frame_data['detections']):
                 ex_box = existing[1]
-                
+
                 # 计算 IoU
                 iou = calculate_iou(interp_box, ex_box)
-                
+
                 # 计算中心点距离
                 ex1, ey1, ex2, ey2 = map(float, ex_box)
                 ecx, ecy = (ex1 + ex2) / 2, (ey1 + ey2) / 2
                 dist = ((icx - ecx) ** 2 + (icy - ecy) ** 2) ** 0.5
-                
-                if is_debug_fill:
-                     print(f"          Existing[{d_i}]: ID={existing[0]} IoU={iou:.2f} Dist={dist:.1f}")
 
                 # 判定重复的标准 (不再依赖 ID):
                 # 1. IoU 较高 (> 0.6) - 说明位置基本重合
                 # 2. 或者中心点非常接近 (< 30px) 且有一定重叠 (> 0.3) - 防止小框重叠度计算偏低
                 is_duplicate = False
-                reason = ""
-                
+
                 if iou > 0.6:
                     is_duplicate = True
-                    reason = f"IoU {iou:.2f} > 0.6"
                 elif dist < 30 and iou > 0.3:
                     is_duplicate = True
-                    reason = f"Dist {dist:.1f} < 30 & IoU {iou:.2f} > 0.3"
 
                 if is_duplicate:
                     has_same_track = True
-                    if is_debug_fill:
-                        print(f"        [Fill 422] ❌ 跳过: 检测到重复 ({reason})")
                     break
 
             if not has_same_track:
@@ -424,12 +384,7 @@ class TemporalConsistencyFixer:
                 x2 = min(w, x2); y2 = min(h, y2)
 
                 if (x2 - x1) < 5 or (y2 - y1) < 5:
-                    if is_debug_fill:
-                         print(f"        [Fill 422] ❌ 跳过: 框太小 {x2-x1}x{y2-y1}")
                     continue
-                
-                if is_debug_fill:
-                    print(f"        [Fill 422] ✅ 成功插入补帧框: {x1},{y1},{x2},{y2}")
 
                 # 裁剪图像并转 tensor
                 ad_patch = frame_data["frame"][y1:y2, x1:x2]
@@ -472,10 +427,9 @@ class VoteBuffer:
         """
         Args:
             window_size: 投票窗口大小 (帧数)
-            brands: 品牌列表
+            brands: 品牌列表 (当前未使用，保留以兼容)
         """
         self.window_size = window_size
-        self.brands = brands or []
         self.buffers = {}
 
     def add(self, track_id: int, brand: str, confidence: float):
@@ -545,14 +499,16 @@ def classify_with_binary_classifiers_enhanced(
     use_multi_scale: bool = False,
 ) -> tuple:
     """
-    使用多个二分类器判断广告品牌 (增强版)
+    使用多个二分类器判断广告品牌 (单张量版本，当前未使用)
+
+    注意: 此函数未被主流程调用，实际使用的是批量版本 classify_batch_with_binary_classifiers
 
     Args:
         ad_tensor: 预处理后的图像张量 (1, C, H, W)
         classifiers: {brand_name: (model, classes)}
         mask_brands: 需要打码的品牌列表
         cls_threshold: 分类置信度阈值
-        use_multi_scale: 是否使用多尺度采样
+        use_multi_scale: 是否使用多尺度采样 (未完全实现)
 
     Returns:
         tuple: (detected_brand, confidence, all_scores)
@@ -617,7 +573,18 @@ def classify_batch_with_binary_classifiers(
     mask_brands: list,
     cls_threshold: float = 0.9,
 ) -> list:
-    """批量使用二分类器判断广告品牌"""
+    """
+    批量使用二分类器判断广告品牌 (主流程使用的函数)
+
+    Args:
+        ad_tensors: 批量预处理后的图像张量 (N, C, H, W)
+        classifiers: 品牌分类器字典 {brand_name: (model, classes)}
+        mask_brands: 需要打码的品牌列表
+        cls_threshold: 分类置信度阈值
+
+    Returns:
+        list: [(brand, confidence), ...] 每个张量的分类结果
+    """
     if ad_tensors.size(0) == 0:
         return []
 
@@ -688,7 +655,32 @@ def process_video(
     iou_threshold=0.4,
     max_displacement=50,
 ):
-    """处理单个视频 (增强版)"""
+    """
+    处理单个视频 (增强版)
+
+    Args:
+        video_path: 输入视频路径
+        output_path: 输出目录
+        seg_model: YOLO 分割模型
+        classifiers: 品牌分类器字典 {brand_name: (model, classes)}
+        mask_brands: 需要打码的品牌列表
+        device: 计算设备 (cpu/cuda/mps)
+        transform: 图像预处理变换
+        conf_threshold: YOLO 检测置信度阈值 (默认: 0.1)
+        blur_strength_config: 模糊强度配置 {brand: strength}
+        debug: 是否在输出视频上绘制检测框和分类信息
+        cls_threshold: CNN 分类置信度阈值 (默认: 0.9)
+        use_track: 是否启用 YOLO 目标跟踪
+        vote_window: 多帧投票窗口大小，0 表示禁用
+        adaptive_threshold: 自适应阈值 (当前未实现，保留以兼容)
+        yolo_only: 只使用 YOLO 检测，跳过 CNN 分类
+        max_missing_frames: 时序补偿允许的最大缺失帧数
+        iou_threshold: 时序补偿的 IoU 阈值
+        max_displacement: 时序补偿的最大位移限制 (像素)
+
+    Returns:
+        bool: 处理是否成功
+    """
     if blur_strength_config is None:
         blur_strength_config = {"default": 51}
 
