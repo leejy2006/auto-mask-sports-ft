@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual Environment
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Git
+.git/
+.gitignore
+
+# Logs
+*.log
+api.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 临时文件
+*.tmp
+*.temp
+*.bak
+*.swp
+
+# 文档
+*.md
+!README.md
+总体需求和项目结构说明.txt
+api_design.md
+install_guide.md
+
+# Docker
+Dockerfile
+.dockerignore
+docker-compose.yml
+
+# 测试
+tests/
+.pytest_cache/

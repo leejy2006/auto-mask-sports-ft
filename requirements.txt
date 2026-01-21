@@ -1,0 +1,23 @@
+# 视频批量打码服务 - Python 依赖
+
+# === Web 框架 ===
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.5.0
+
+# === 深度学习框架 ===
+torch>=2.0.0
+torchvision>=0.15.0
+
+# === 计算机视觉 ===
+opencv-python>=4.8.0
+Pillow>=10.0.0
+
+# === YOLO 目标检测 ===
+ultralytics>=8.0.0
+
+# === 科学计算 ===
+numpy>=1.24.0
+
+# === 进度显示 ===
+tqdm>=4.66.0
