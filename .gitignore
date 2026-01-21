@@ -35,6 +35,7 @@ train/*/models/
 *.pt
 *.pth
 *.onnx
+train/
 
 # Training outputs and datasets
 train/ad_segmentation/ad_label_dataset/
