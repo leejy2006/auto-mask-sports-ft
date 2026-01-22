@@ -5,7 +5,9 @@ fastapi>=0.104.0
 uvicorn[standard]>=0.24.0
 pydantic>=2.5.0
 
-# === 深度学习框架 ===
+# === 深度学习框架 (CUDA 12.1 版本，兼容 CUDA 11.8) ===
+# 如果运行环境 CUDA 版本不同，请访问 https://pytorch.org/get-loc-start 获取安装命令
+--extra-index-url https://download.pytorch.org/whl/cu121
 torch>=2.0.0
 torchvision>=0.15.0
 
@@ -21,3 +23,4 @@ numpy>=1.24.0
 
 # === 进度显示 ===
 tqdm>=4.66.0
+

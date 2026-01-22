@@ -1,3 +1,6 @@
+# 多架构支持: ARM64 (Mac) -> AMD64 (Linux Server)
+# 构建: docker buildx build --platform linux/amd64 -t auto_mask:1.0.0 .
+
 FROM python:3.12-slim
 
 WORKDIR /app
