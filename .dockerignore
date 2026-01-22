@@ -41,10 +41,10 @@ Thumbs.db
 
 # 文档
 *.md
-!README.md
 总体需求和项目结构说明.txt
 api_design.md
 install_guide.md
+CLAUDE.md
 
 # Docker
 Dockerfile
@@ -54,3 +54,41 @@ docker-compose.yml
 # 测试
 tests/
 .pytest_cache/
+
+# === 项目特定排除 ===
+
+# 训练相关（生产环境不需要）
+train/
+train_ad_segmentation.py
+train_ad_classifier.py
+brands_classifier_train.py
+
+# 输出和评估结果
+output/
+eval_output/
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.flv
+
+# 测试数据
+datasets/
+dataset*.py
+test_*.py
+*_test.py
+
+# 临时脚本和工具（保留必需的 brands_mask_enhanced.py）
+*_debug.py
+*_backup.py
+*_old.py
+
+# 配置文件（开发用）
+*.local.json
+.env.local
+.env.*.local
+
+# 其他开发文件
+TODO.md
+NOTES.md
+README_*.md
