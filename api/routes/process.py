@@ -229,7 +229,12 @@ def process_videos(request: ProcessRequest):
     all_success = all(r.reason is None for r in results)
     all_completed = all(r.percent == 100 for r in results if r.reason is None)
 
-    if all_success and all_completed:
+    # 检查是否有文件不存在
+    has_not_found = any(r.reason == "文件不存在" for r in results)
+
+    if has_not_found:
+        return ProcessResponse(status=404, content="文件不存在", data=results)
+    elif all_success and all_completed:
         return ProcessResponse(status=200, content="处理完成", data=results)
     elif all_success:
         return ProcessResponse(status=200, content="处理中", data=results)

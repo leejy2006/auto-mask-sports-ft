@@ -58,5 +58,7 @@ eval_output/
 *.mp4
 .claude/
 
+hysca.yaml
+
 # Config with sensitive paths (keep template)
 # default.json  # Uncomment if you don't want to track config

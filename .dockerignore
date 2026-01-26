@@ -92,3 +92,5 @@ test_*.py
 TODO.md
 NOTES.md
 README_*.md
+
+hysca.yaml

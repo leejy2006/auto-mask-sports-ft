@@ -1,7 +1,12 @@
 # 多架构支持: ARM64 (Mac) -> AMD64 (Linux Server)
-# 构建: docker build --platform linux/amd64 -t registry.cmvideo.cn/operation-dev/auto_mask:1.0.0 .
+# 构建: docker build --platform linux/amd64 -t registry.cmvideo.cn/operation-dev/scep-auto-mask:1.0.0 .
 
 FROM python:3.12-slim
+
+# 创建用户和目录
+RUN groupadd -r migu && useradd -r -g migu -m -s /bin/bash migu \
+    && mkdir -p /home/migu/scep/manager \
+    && chown -R migu:migu /home/migu
 
 WORKDIR /app
 
@@ -15,11 +20,20 @@ RUN rm -rf /var/lib/apt/lists/* \
     ffmpeg libgl1 libglib2.0-0 libgomp1 \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
-# 安装 Python 依赖 
-RUN pip install --no-cache-dir -r requirements.txt 
+# 复制依赖文件（利用层缓存）
+COPY requirements.txt .
+
+# 安装 Python 依赖
+RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制应用代码
 COPY . .
+
+# 修改应用目录所有权
+RUN chown -R migu:migu /app
+
+# 切换到 migu 用户
+USER migu
 
 # 暴露端口
 EXPOSE 5008
