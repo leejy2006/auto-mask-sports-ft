@@ -184,29 +184,18 @@ class VideoProcessor:
                 max_missing_frames=max_missing_frames,
                 iou_threshold=iou_threshold,
                 max_displacement=max_displacement,
+                progress_callback=progress_callback,
             )
 
             if not result:
                 logger.error(f"process_video 返回 False")
                 return False, None, "视频处理失败"
 
-            # brands_mask_enhanced 会生成带时间戳的文件名：{video_name}_masked_{timestamp}.mp4
-            # 需要找到并重命名为预期的文件名
-            pattern = os.path.join(video_dir, f"{video_name}_masked_*.mp4")
-            matching_files = glob.glob(pattern)
-
-            if not matching_files:
-                logger.error(f"未找到生成的输出文件: {pattern}")
+            # brands_mask_enhanced 生成的文件名：{video_name}_masked.mp4
+            # 直接检查预期文件是否存在
+            if not os.path.exists(output_path):
+                logger.error(f"未找到生成的输出文件: {output_path}")
                 return False, None, "输出文件未生成"
-
-            # 取最新的文件
-            generated_file = max(matching_files, key=os.path.getmtime)
-            logger.info(f"生成的文件: {generated_file}")
-
-            # 重命名为预期的文件名
-            if os.path.exists(output_path):
-                os.remove(output_path)
-            os.rename(generated_file, output_path)
 
             logger.info(f"视频处理成功: {output_path}")
             return True, output_path, None

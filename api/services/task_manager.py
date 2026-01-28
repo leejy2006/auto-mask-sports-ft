@@ -94,9 +94,11 @@ class TaskManager:
         state_file = self._get_state_file(task_id, status.input_path)
 
         with self._lock:
-            # 状态为 completed 或 failed 时，删除状态文件
+            # 状态为 completed 或 failed 时，保留在内存缓存中，但删除文件
             if status.status in ("completed", "failed"):
-                self._cache.pop(task_id, None)
+                # 更新内存缓存，保留状态以便查询
+                self._cache[task_id] = status
+                # 删除状态文件（不需要持久化）
                 if state_file.exists():
                     state_file.unlink()
                 return

@@ -18,6 +18,7 @@ RUN rm -rf /var/lib/apt/lists/* \
     -o Acquire::http::Pipeline-Depth=0 \
     -o Acquire::http::ConnectionAttempts=10 \
     ffmpeg libgl1 libglib2.0-0 libgomp1 \
+    libavcodec-extra \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
 # 复制依赖文件（利用层缓存）

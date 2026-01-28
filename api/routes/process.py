@@ -78,14 +78,20 @@ class TaskQueue:
             # 获取处理器
             processor = get_processor()
 
-            # 处理视频（注意：brands_mask_enhanced 不支持进度回调）
+            # 创建进度回调函数
+            def progress_callback(percent: int):
+                """进度回调函数"""
+                task_manager.update(
+                    status.input_path,
+                    percent=percent
+                )
+
+            # 处理视频（带进度回调）
             success, output_path, error = processor.process(
                 input_path=status.input_path,
                 force=False,
-                progress_callback=None  # 暂不支持进度回调
+                progress_callback=progress_callback
             )
-
-            logger.info(f"处理完成: {status.input_path}, success={success}, output={output_path}")
 
             if success:
                 task_manager.update(
@@ -170,30 +176,28 @@ def process_videos(request: ProcessRequest):
             ))
             continue
 
-        # 检查输出文件是否存在
-        processor = get_processor()
-        output_path = processor.get_output_path(video_path)
-
-        # 如果不强制重新处理，且输出文件存在，直接返回
-        if not request.force and os.path.exists(output_path):
-            results.append(TaskResult(
-                input=video_path,
-                output=output_path,
-                percent=100,
-                reason=None
-            ))
-            continue
-
         # 获取或创建任务
         status = task_manager.get(video_path)
         if status is None:
             status = task_manager.create(video_path)
             logger.info(f"创建新任务: {video_path}")
 
-        # 如果任务已完成或失败，重新创建
-        if status and status.status in ("completed", "failed"):
-            status = task_manager.create(video_path)
-            logger.info(f"重新创建任务: {video_path}")
+        # 如果任务已完成或失败，且输出文件存在，直接返回结果
+        if status.status in ("completed", "failed"):
+            processor = get_processor()
+            output_path = processor.get_output_path(video_path)
+            if os.path.exists(output_path):
+                results.append(TaskResult(
+                    input=video_path,
+                    output=output_path,
+                    percent=100 if status.status == "completed" else 0,
+                    reason=None
+                ))
+                continue
+            else:
+                # 文件不存在，重新创建任务
+                status = task_manager.create(video_path)
+                logger.info(f"重新创建任务（文件不存在）: {video_path}")
 
         # 如果任务正在处理，返回当前状态
         if status and status.status == "processing":

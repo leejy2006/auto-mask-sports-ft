@@ -35,7 +35,6 @@ from pathlib import Path
 from tqdm import tqdm
 from PIL import Image
 from collections import defaultdict, deque
-from datetime import datetime
 
 
 # 默认配置文件路径
@@ -654,6 +653,7 @@ def process_video(
     max_missing_frames=2,
     iou_threshold=0.4,
     max_displacement=50,
+    progress_callback=None,
 ):
     """
     处理单个视频 (增强版)
@@ -694,12 +694,54 @@ def process_video(
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    video_name = Path(video_path).stem
+    # 获取源视频编码
+    original_fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
+    original_codec = "".join([chr((original_fourcc >> 8 * i) & 0xFF) for i in range(4)])
+
+    # 获取原视频格式
+    video_path_obj = Path(video_path)
+    video_name = video_path_obj.stem
+    original_ext = video_path_obj.suffix  # 原扩展名，如 .avi, .mp4
+
+    # 输出原视频基础信息
+    print(f"\n{'='*50}")
+    print(f"📼 原视频信息: {video_path}")
+    print(f"{'='*50}")
+    print(f"📐 分辨率: {width}x{height}")
+    print(f"🎞️  帧率: {fps} FPS")
+    print(f"🎬 总帧数: {total_frames}")
+    print(f"📦 容器格式: {original_ext}")
+    print(f"🎥 视频编码: {original_codec}")
+    duration = total_frames / fps if fps > 0 else 0
+    print(f"⏱️  时长: {duration:.2f} 秒 ({duration/60:.1f} 分钟)")
+    print(f"{'='*50}\n")
+
     suffix = "_masked_debug" if debug else "_masked"
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
-    output_file = os.path.join(output_path, f"{video_name}{suffix}_{timestamp}.mp4")
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    out = cv2.VideoWriter(output_file, fourcc, fps, (width, height))
+    output_file = os.path.join(output_path, f"{video_name}{suffix}{original_ext}")
+
+    # 尝试按优先级使用编码: 源编码 -> H.264 -> mp4v
+    codecs = [original_codec, "avc1", "mp4v"]
+    out = None
+
+    for codec in codecs:
+        try:
+            fourcc = cv2.VideoWriter_fourcc(*codec)
+            out = cv2.VideoWriter(output_file, fourcc, fps, (width, height))
+            if out.isOpened():
+                if codec == original_codec:
+                    print(f"📹 使用源视频编码: {codec}")
+                elif codec == "avc1":
+                    print(f"📹 回退到 H.264 编码")
+                else:
+                    print(f"📹 回退到 mp4v 编码")
+                break
+        except Exception:
+            continue
+
+    if out is None or not out.isOpened():
+        print(f"❌ 无法创建视频写入器")
+        cap.release()
+        return False
 
     stats = {
         "masked_count": 0,
@@ -923,8 +965,13 @@ def process_video(
         ready_frames = consistency_fixer.get_ready()
         for frame_data in ready_frames:
             process_and_write_frame(frame_data)
-        
+
         frame_idx += 1
+
+        # 更新进度回调（基于实际处理的帧数）
+        if progress_callback:  # 每帧都更新
+            progress_percent = int((frame_idx / total_frames) * 100)
+            progress_callback(progress_percent)
 
     # Flush
     consistency_fixer.finish()
@@ -936,7 +983,12 @@ def process_video(
     cap.release()
     out.release()
 
-    merge_audio_ffmpeg(output_file, video_path, output_file)
+    # 合并音频（ffmpeg 操作）
+    merge_success = merge_audio_ffmpeg(output_file, video_path, output_file)
+
+    # 确保最终进度为 100%
+    if progress_callback:
+        progress_callback(100)
 
     cache_hit_rate = (
         ((stats["total_ads"] - stats["classify_count"]) / stats["total_ads"] * 100)
@@ -951,6 +1003,12 @@ def process_video(
     if consistency_fixer.compensated_count > 0:
         print(f"   🔧 补偿检测: {consistency_fixer.compensated_count} 个框被时序补偿修复")
     print(f"   输出: {output_file}")
+
+    # 检查最终文件是否存在
+    if not os.path.exists(output_file):
+        print(f"❌ 输出文件不存在: {output_file}")
+        return False
+
     return True
 
 
