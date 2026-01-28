@@ -1,14 +1,17 @@
 # 多架构支持: ARM64 (Mac) -> AMD64 (Linux Server)
 # 构建: docker build --platform linux/amd64 -t registry.cmvideo.cn/operation-dev/scep-auto-mask:1.0.0 .
 
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
 # 创建用户和目录
 RUN groupadd -r migu && useradd -r -g migu -m -s /bin/bash migu \
     && mkdir -p /home/migu/scep/manager \
     && chown -R migu:migu /home/migu
 
-WORKDIR /app
+WORKDIR /home/migu
+
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' \
+    /etc/apt/sources.list.d/debian.sources
 
 # 安装系统依赖
 RUN rm -rf /var/lib/apt/lists/* \
@@ -23,8 +26,12 @@ RUN rm -rf /var/lib/apt/lists/* \
 
 # 复制依赖文件（利用层缓存）
 COPY requirements.txt .
-
-# 安装 Python 依赖
+RUN pip config set global.index-url https://mirrors.aliyun.com/pypi/simple \
+ && pip config set install.trusted-host mirrors.aliyun.com
+RUN pip install torch torchvision \
+    --index-url https://download.pytorch.org/whl/cu129 \
+    --find-links https://mirrors.aliyun.com/pytorch-wheels/cu129
+ # 安装 Python 依赖
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制应用代码

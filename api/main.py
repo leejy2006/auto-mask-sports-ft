@@ -6,6 +6,7 @@ from api.services.task_manager import task_manager
 from api.routes.process import get_queue
 from api.config import settings
 import logging
+from logging.handlers import RotatingFileHandler
 import torch
 
 # 配置日志
@@ -14,7 +15,11 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     handlers=[
         logging.StreamHandler(),  # 输出到控制台
-        logging.FileHandler("api.log")  # 输出到文件
+        RotatingFileHandler(
+            "api.log",
+            maxBytes=100 * 1024 * 1024,  # 100MB
+            backupCount=5  # 保留5个备份文件
+        )
     ]
 )
 logger = logging.getLogger(__name__)
