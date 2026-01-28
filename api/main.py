@@ -8,17 +8,22 @@ from api.config import settings
 import logging
 from logging.handlers import RotatingFileHandler
 import torch
+import os
+
+# 确保日志目录存在
+os.makedirs(settings.LOG_DIR, exist_ok=True)
 
 # 配置日志
+log_file_path = os.path.join(settings.LOG_DIR, settings.LOG_FILE)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     handlers=[
         logging.StreamHandler(),  # 输出到控制台
         RotatingFileHandler(
-            "api.log",
-            maxBytes=100 * 1024 * 1024,  # 100MB
-            backupCount=5  # 保留5个备份文件
+            log_file_path,
+            maxBytes=settings.LOG_MAX_BYTES,
+            backupCount=settings.LOG_BACKUP_COUNT
         )
     ]
 )

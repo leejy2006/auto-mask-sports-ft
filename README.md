@@ -88,11 +88,33 @@ pip install -r requirements.txt
 # 构建镜像
 docker build -t registry.cmvideo.cn/operation-dev/scep-auto-mask:${version} .
 
-# 运行容器
+# 运行容器（基础）
 docker run -d \
   -p 5008:5008 \
   registry.cmvideo.cn/operation-dev/scep-auto-mask:${version}
+
+# 运行容器（带环境变量配置）
+docker run -d \
+  -p 5008:5008 \
+  -e DEVICE=cuda \
+  -e LOG_DIR=/home/migu \
+  registry.cmvideo.cn/operation-dev/scep-auto-mask:${version}
 ```
+
+**环境变量说明：**
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `API_HOST` | `0.0.0.0` | API 监听地址 |
+| `API_PORT` | `5008` | API 端口 |
+| `DEVICE` | `auto` | 计算设备：`auto`/`cuda`/`cpu`/`mps` |
+| `MODELS_PATH` | `./models` | 模型文件路径 |
+| `QUEUE_SIZE` | `100` | 任务队列最大长度 |
+| `TASK_TIMEOUT` | `3600` | 任务超时时间（秒） |
+| `LOG_DIR` | `./logs` | 日志目录 |
+| `LOG_FILE` | `api.log` | 日志文件名 |
+| `LOG_MAX_BYTES` | `104857600` | 日志文件最大大小（100MB） |
+| `LOG_BACKUP_COUNT` | `5` | 日志文件备份数量 |
 
 ### 直接运行
 

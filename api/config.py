@@ -21,5 +21,11 @@ class Settings:
     # 任务超时
     TASK_TIMEOUT: int = int(os.environ.get("TASK_TIMEOUT", "3600"))
 
+    # 日志配置
+    LOG_DIR: str = os.environ.get("LOG_DIR", "./logs")
+    LOG_FILE: str = os.environ.get("LOG_FILE", "api.log")
+    LOG_MAX_BYTES: int = int(os.environ.get("LOG_MAX_BYTES", str(100 * 1024 * 1024)))  # 100MB
+    LOG_BACKUP_COUNT: int = int(os.environ.get("LOG_BACKUP_COUNT", "5"))
+
 
 settings = Settings()

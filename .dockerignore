@@ -29,6 +29,9 @@ ENV/
 *.log
 api.log
 
+# YOLO 运行结果
+runs/
+
 # OS
 .DS_Store
 Thumbs.db

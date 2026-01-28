@@ -8,8 +8,7 @@ RUN groupadd -r migu && useradd -r -g migu -m -s /bin/bash migu \
     && mkdir -p /home/migu/scep/manager \
     && chown -R migu:migu /home/migu
 
-WORKDIR /home/migu
-
+WORKDIR /app
 RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' \
     /etc/apt/sources.list.d/debian.sources
 

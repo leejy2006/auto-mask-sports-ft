@@ -913,10 +913,10 @@ def process_video(
 
         if use_track:
             results = seg_model.track(
-                frame, conf=conf_threshold, persist=True, verbose=False
+                frame, conf=conf_threshold, persist=True, verbose=False, save=False
             )
         else:
-            results = seg_model(frame, conf=conf_threshold, verbose=False)
+            results = seg_model(frame, conf=conf_threshold, verbose=False, save=False)
 
         current_detections = []
         for result in results:
