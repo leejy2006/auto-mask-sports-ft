@@ -9,6 +9,8 @@ import logging
 from logging.handlers import RotatingFileHandler
 import torch
 import os
+import cv2
+import subprocess
 
 # 确保日志目录存在
 os.makedirs(settings.LOG_DIR, exist_ok=True)
@@ -45,6 +47,37 @@ def detect_device():
     logger.info(f"检测到设备: {device_name}")
     return device
 
+
+
+def check_ffmpeg_support():
+    """检测 FFmpeg 是否可用以及是否支持 h264_nvenc"""
+    support = {
+        "ffmpeg": False,
+        "h264_nvenc": False,
+        "libx264": False
+    }
+    
+    try:
+        # Check if ffmpeg is available
+        result = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True)
+        if result.returncode == 0:
+            support["ffmpeg"] = True
+            
+        # Check encoders
+        result = subprocess.run(["ffmpeg", "-encoders"], capture_output=True, text=True)
+        output = result.stdout
+        
+        if "h264_nvenc" in output:
+            support["h264_nvenc"] = True
+        
+        if "libx264" in output:
+            support["libx264"] = True
+            
+    except Exception:
+        pass
+        
+    return support
+
 # 创建 FastAPI 应用
 app = FastAPI(
     title="视频批量打码服务",
@@ -64,7 +97,36 @@ async def startup_event():
     logger.info("=" * 60)
 
     # 检测设备
-    detect_device()
+    device = detect_device()
+
+    # 检测 FFmpeg 支持
+    ffmpeg_support = check_ffmpeg_support()
+    
+    if not ffmpeg_support["ffmpeg"]:
+        logger.error("❌ 未检测到 FFmpeg! 请确保已安装 ffmpeg 并添加到环境变量。")
+        logger.error("   视频生成可能会失败。")
+    else:
+        logger.info("FFmpegStatus: ✅ 可用")
+        
+        # 编码器检查
+        encoders = []
+        if ffmpeg_support["libx264"]:
+            encoders.append("libx264 (CPU)")
+        if ffmpeg_support["h264_nvenc"]:
+            encoders.append("h264_nvenc (NVIDIA GPU)")
+            
+        if encoders:
+            logger.info(f"可用 H.264 编码器: {', '.join(encoders)}")
+        else:
+            logger.warning("⚠️  未检测到常用 H.264 编码器 (libx264/h264_nvenc)")
+
+        # 结合设备检测给出运行模式建议
+        if device.type == "cuda" and ffmpeg_support["h264_nvenc"]:
+            logger.info("🚀 运行模式: 全 GPU 加速 (推理+编码)")
+        elif device.type == "cuda":
+            logger.info("⚠️  运行模式: 混合模式 (GPU推理 + CPU编码)")
+        else:
+            logger.info("🐢 运行模式: CPU 模式")
 
     # 预加载模型
     try:

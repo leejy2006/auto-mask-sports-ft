@@ -97,6 +97,102 @@ def merge_audio_ffmpeg(video_path: str, audio_source: str, output_path: str) -> 
         return False
 
 
+class FFmpegVideoWriter:
+    """基于 FFmpeg 的视频写入器，支持 CPU/GPU H264 编码"""
+
+    def __init__(self, filename, width, height, fps, use_gpu=False):
+        self.filename = filename
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.use_gpu = use_gpu
+        self.process = None
+        self._initialize_process()
+
+    def _check_nvenc_available(self):
+        """检查是否有可用的 NVIDIA 编码器"""
+        try:
+            # 简单检查 ffmpeg 是否支持 h264_nvenc
+            cmd = ["ffmpeg", "-encoders"]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            return "h264_nvenc" in result.stdout
+        except Exception:
+            return False
+
+    def _initialize_process(self):
+        # 确定编码器
+        encoder = "libx264"
+        preset = "fast"
+        
+        # 如果请求使用 GPU 且环境支持
+        if self.use_gpu:
+            if self._check_nvenc_available():
+                encoder = "h264_nvenc"
+                preset = "p4"  # Medium preset for NVENC
+                print(f"   🚀 使用 GPU 编码器: {encoder}")
+            else:
+                print(f"   ⚠️  未检测到 h264_nvenc，回退到 CPU 编码 (libx264)")
+        else:
+            print(f"   via CPU 编码器: {encoder}")
+
+        # 构建 ffmpeg 命令
+        # -y: 覆盖输出
+        # -f rawvideo: 输入格式
+        # -vcodec rawvideo: 输入编码
+        # -pix_fmt bgr24: 输入像素格式 (OpenCV 默认是 BGR)
+        # -s: 分辨率
+        # -r: 帧率
+        # -i -: 从 stdin 读取
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-s", f"{self.width}x{self.height}",
+            "-pix_fmt", "bgr24",
+            "-r", str(self.fps),
+            "-i", "-",
+            "-c:v", encoder,
+            "-pix_fmt", "yuv420p",  # 兼容性最好的像素格式
+            "-preset", preset,
+            "-b:v", "6M",           # 目标码率 6M (可调整)
+            "-maxrate", "8M",
+            "-bufsize", "12M",
+            self.filename
+        ]
+        
+        # 隐藏 ffmpeg 的日志输出
+        self.process = subprocess.Popen(
+            cmd, 
+            stdin=subprocess.PIPE, 
+            stdout=subprocess.DEVNULL, 
+            stderr=subprocess.PIPE  # 捕获错误以便调试
+        )
+
+    def write(self, frame):
+        """写入一帧 (numpy array BGR)"""
+        if self.process is None:
+            return
+            
+        try:
+            if frame.shape[0] != self.height or frame.shape[1] != self.width:
+                # 尺寸不匹配时 resize
+                frame = cv2.resize(frame, (self.width, self.height))
+                
+            self.process.stdin.write(frame.tobytes())
+        except Exception as e:
+            print(f"写入帧失败: {e}")
+
+    def isOpened(self):
+        return self.process is not None and self.process.poll() is None
+
+    def release(self):
+        if self.process:
+            self.process.stdin.close()
+            self.process.wait()
+            self.process = None
+
+
 class AdClassifier(nn.Module):
     """广告品牌分类器 (二分类版本)"""
 
@@ -694,10 +790,6 @@ def process_video(
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    # 获取源视频编码
-    original_fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
-    original_codec = "".join([chr((original_fourcc >> 8 * i) & 0xFF) for i in range(4)])
-
     # 获取原视频格式
     video_path_obj = Path(video_path)
     video_name = video_path_obj.stem
@@ -711,7 +803,6 @@ def process_video(
     print(f"🎞️  帧率: {fps} FPS")
     print(f"🎬 总帧数: {total_frames}")
     print(f"📦 容器格式: {original_ext}")
-    print(f"🎥 视频编码: {original_codec}")
     duration = total_frames / fps if fps > 0 else 0
     print(f"⏱️  时长: {duration:.2f} 秒 ({duration/60:.1f} 分钟)")
     print(f"{'='*50}\n")
@@ -719,27 +810,23 @@ def process_video(
     suffix = "_masked_debug" if debug else "_masked"
     output_file = os.path.join(output_path, f"{video_name}{suffix}{original_ext}")
 
-    # 尝试按优先级使用编码: 源编码 -> H.264 -> mp4v
-    codecs = [original_codec, "avc1", "mp4v"]
-    out = None
+    # 使用自定义 FFmpegVideoWriter 替代 OpenCV VideoWriter
+    # 检查是否应该尝试使用 GPU (如果有 CUDA 设备)
+    use_gpu_encode = False
+    if isinstance(device, str) and "cuda" in device:
+        use_gpu_encode = True
+    elif isinstance(device, torch.device) and device.type == "cuda":
+        use_gpu_encode = True
+        
+    try:
+        out = FFmpegVideoWriter(output_file, width, height, fps, use_gpu=use_gpu_encode)
+    except Exception as e:
+        print(f"❌ 无法初始化视频写入器: {e}")
+        cap.release()
+        return False
 
-    for codec in codecs:
-        try:
-            fourcc = cv2.VideoWriter_fourcc(*codec)
-            out = cv2.VideoWriter(output_file, fourcc, fps, (width, height))
-            if out.isOpened():
-                if codec == original_codec:
-                    print(f"📹 使用源视频编码: {codec}")
-                elif codec == "avc1":
-                    print(f"📹 回退到 H.264 编码")
-                else:
-                    print(f"📹 回退到 mp4v 编码")
-                break
-        except Exception:
-            continue
-
-    if out is None or not out.isOpened():
-        print(f"❌ 无法创建视频写入器")
+    if not out.isOpened():
+        print(f"❌ 视频写入器未正常启动")
         cap.release()
         return False
 
