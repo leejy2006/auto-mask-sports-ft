@@ -40,7 +40,7 @@ COPY . .
 RUN chown -R migu:migu /app
 
 # 切换到 migu 用户
-USER migu
+# USER migu
 
 # 暴露端口
 EXPOSE 5008

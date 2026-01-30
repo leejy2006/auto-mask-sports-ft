@@ -96,8 +96,7 @@ docker run -d \
 # 运行容器（带环境变量配置）
 docker run -d \
   -p 5008:5008 \
-  -e DEVICE=cuda \
-  -e LOG_DIR=/home/migu \
+  -v /Users/deadlion/Downloads:/home/migu/scep/manager
   registry.cmvideo.cn/operation-dev/scep-auto-mask:${version}
 ```
 
