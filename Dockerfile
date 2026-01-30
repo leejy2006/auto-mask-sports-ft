@@ -21,6 +21,7 @@ RUN rm -rf /var/lib/apt/lists/* \
     -o Acquire::http::ConnectionAttempts=10 \
     ffmpeg libgl1 libglib2.0-0 libgomp1 \
     libavcodec-extra \
+    procps \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
 # 复制依赖文件（利用层缓存）
@@ -34,7 +35,13 @@ RUN pip install torch torchvision \
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制应用代码
+# 复制应用代码
 COPY . .
+
+# 注入版本信息
+ARG GIT_COMMIT=unknown
+ARG BUILD_TIME=unknown
+RUN echo "{\"git_commit\": \"$GIT_COMMIT\", \"build_time\": \"$BUILD_TIME\"}" > version_info.json
 
 # 修改应用目录所有权
 RUN chown -R migu:migu /app

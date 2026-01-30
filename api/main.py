@@ -10,7 +10,9 @@ from logging.handlers import RotatingFileHandler
 import torch
 import os
 import cv2
+import cv2
 import subprocess
+import json
 
 # 确保日志目录存在
 os.makedirs(settings.LOG_DIR, exist_ok=True)
@@ -78,6 +80,20 @@ def check_ffmpeg_support():
         
     return support
 
+def get_version_info():
+    """读取并返回版本信息"""
+    version_file = "version_info.json"
+    default_info = {"git_commit": "unknown", "build_time": "unknown"}
+    
+    if os.path.exists(version_file):
+        try:
+            with open(version_file, "r") as f:
+                return json.load(f)
+        except Exception:
+            return default_info
+    return default_info
+
+
 # 创建 FastAPI 应用
 app = FastAPI(
     title="视频批量打码服务",
@@ -102,6 +118,11 @@ async def startup_event():
     # 检测 FFmpeg 支持
     ffmpeg_support = check_ffmpeg_support()
     
+    # 打印版本信息
+    version_info = get_version_info()
+    logger.info(f"Version: {version_info.get('git_commit', 'unknown')}")
+    logger.info(f"BuildTime: {version_info.get('build_time', 'unknown')}")
+
     if not ffmpeg_support["ffmpeg"]:
         logger.error("❌ 未检测到 FFmpeg! 请确保已安装 ffmpeg 并添加到环境变量。")
         logger.error("   视频生成可能会失败。")
@@ -175,9 +196,12 @@ async def shutdown_event():
 @app.get("/")
 async def root():
     """根路径"""
+    version_info = get_version_info()
     return {
         "service": "视频批量打码服务",
         "version": "1.0.0",
+        "git_commit": version_info.get("git_commit", "unknown"),
+        "build_time": version_info.get("build_time", "unknown"),
         "status": "running"
     }
 

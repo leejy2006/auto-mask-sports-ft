@@ -26,6 +26,7 @@ import json
 import os
 import subprocess
 import cv2
+import threading
 import numpy as np
 import torch
 import torch.nn as nn
@@ -98,7 +99,7 @@ def merge_audio_ffmpeg(video_path: str, audio_source: str, output_path: str) -> 
 
 
 class FFmpegVideoWriter:
-    """基于 FFmpeg 的视频写入器，支持 CPU/GPU H264 编码"""
+    """基于 FFmpeg 的视频写入器，支持 CPU/GPU H264 编码 (优化版: 防阻塞/超时控制)"""
 
     def __init__(self, filename, width, height, fps, use_gpu=False):
         self.filename = filename
@@ -114,7 +115,7 @@ class FFmpegVideoWriter:
         try:
             # 简单检查 ffmpeg 是否支持 h264_nvenc
             cmd = ["ffmpeg", "-encoders"]
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
             return "h264_nvenc" in result.stdout
         except Exception:
             return False
@@ -129,67 +130,91 @@ class FFmpegVideoWriter:
             if self._check_nvenc_available():
                 encoder = "h264_nvenc"
                 preset = "p4"  # Medium preset for NVENC
-                print(f"   🚀 使用 GPU 编码器: {encoder}")
+                print(f"   🚀 使用 NVENC GPU 编码: {encoder}")
             else:
                 print(f"   ⚠️  未检测到 h264_nvenc，回退到 CPU 编码 (libx264)")
         else:
-            print(f"   via CPU 编码器: {encoder}")
+            print(f"   🧠 使用 CPU 编码器: {encoder}")
 
         # 构建 ffmpeg 命令
-        # -y: 覆盖输出
-        # -f rawvideo: 输入格式
-        # -vcodec rawvideo: 输入编码
-        # -pix_fmt bgr24: 输入像素格式 (OpenCV 默认是 BGR)
-        # -s: 分辨率
-        # -r: 帧率
-        # -i -: 从 stdin 读取
         cmd = [
             "ffmpeg",
             "-y",
+            "-loglevel", "error",  # 减少日志输出
             "-f", "rawvideo",
             "-vcodec", "rawvideo",
             "-s", f"{self.width}x{self.height}",
             "-pix_fmt", "bgr24",
             "-r", str(self.fps),
+            "-thread_queue_size", "1024",  # 增大输入队列防止阻塞
             "-i", "-",
             "-c:v", encoder,
-            "-pix_fmt", "yuv420p",  # 兼容性最好的像素格式
+            "-pix_fmt", "yuv420p",
             "-preset", preset,
-            "-b:v", "6M",           # 目标码率 6M (可调整)
+            "-b:v", "6M",
             "-maxrate", "8M",
             "-bufsize", "12M",
             self.filename
         ]
         
-        # 隐藏 ffmpeg 的日志输出
         self.process = subprocess.Popen(
             cmd, 
             stdin=subprocess.PIPE, 
             stdout=subprocess.DEVNULL, 
-            stderr=subprocess.PIPE  # 捕获错误以便调试
+            stderr=subprocess.PIPE,  # 捕获 stderr
+            bufsize=0  # 无缓冲
         )
 
+        # 🚨 关键：启动独立线程持续读取 stderr，防止缓冲区写满导致主进程死锁
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, 
+            daemon=True
+        )
+        self._stderr_thread.start()
+
+    def _drain_stderr(self):
+        """持续消耗 stderr 输出"""
+        try:
+            for _ in self.process.stderr:
+                pass
+        except Exception:
+            pass
+
     def write(self, frame):
-        """写入一帧 (numpy array BGR)"""
-        if self.process is None:
-            return
+        """写入一帧"""
+        if not self.isOpened():
+            return False
             
         try:
             if frame.shape[0] != self.height or frame.shape[1] != self.width:
-                # 尺寸不匹配时 resize
                 frame = cv2.resize(frame, (self.width, self.height))
                 
             self.process.stdin.write(frame.tobytes())
+            return True
+        except BrokenPipeError:
+            print("❌ FFmpeg stdin 已关闭")
+            return False
         except Exception as e:
-            print(f"写入帧失败: {e}")
+            print(f"❌ 写入失败: {e}")
+            return False
 
     def isOpened(self):
         return self.process is not None and self.process.poll() is None
 
     def release(self):
         if self.process:
-            self.process.stdin.close()
-            self.process.wait()
+            try:
+                self.process.stdin.close()
+            except Exception:
+                pass
+                
+            try:
+                # 等待进程结束，设置超时
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                print("⚠️ FFmpeg 未正常退出，强制 kill")
+                self.process.kill()
+                
             self.process = None
 
 
