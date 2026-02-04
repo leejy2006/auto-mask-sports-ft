@@ -13,6 +13,7 @@ RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' \
     /etc/apt/sources.list.d/debian.sources
 
 # 安装系统依赖
+ENV PYTHONUNBUFFERED=1
 RUN rm -rf /var/lib/apt/lists/* \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -34,11 +35,13 @@ RUN pip install torch torchvision \
  # 安装 Python 依赖
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 复制应用代码
-# 复制应用代码
-COPY . .
+# 复制应用代码 (分层复制以优化缓存)
+COPY api/ ./api/
+COPY models/ ./models/
+COPY brands_mask_enhanced.py .
+COPY default.json .
 
-# 注入版本信息
+# 注入版本信息 (放在最后以确保前面的层被缓存)
 ARG GIT_COMMIT=unknown
 ARG BUILD_TIME=unknown
 RUN echo "{\"git_commit\": \"$GIT_COMMIT\", \"build_time\": \"$BUILD_TIME\"}" > version_info.json

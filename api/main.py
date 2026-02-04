@@ -7,6 +7,8 @@ from api.routes.process import get_queue
 from api.config import settings
 import logging
 from logging.handlers import RotatingFileHandler
+import datetime
+import pytz
 import torch
 import os
 import cv2
@@ -14,23 +16,50 @@ import cv2
 import subprocess
 import json
 
+# 自定义日志格式器，使用上海时区
+class ShanghaiTimeFormatter(logging.Formatter):
+    """自定义日志格式器，使用上海时区 (UTC+8)"""
+    def __init__(self, fmt=None, datefmt=None, style='%'):
+        super().__init__(fmt, datefmt, style)
+        # 设置上海时区
+        self.tz = pytz.timezone('Asia/Shanghai')
+
+    def formatTime(self, record, datefmt=None):
+        # 将时间转换为上海时区
+        ct = datetime.datetime.fromtimestamp(record.created, tz=self.tz)
+        if datefmt:
+            s = ct.strftime(datefmt)
+        else:
+            s = ct.strftime("%Y-%m-%d %H:%M:%S")
+        return s
+
 # 确保日志目录存在
 os.makedirs(settings.LOG_DIR, exist_ok=True)
 
 # 配置日志
 log_file_path = os.path.join(settings.LOG_DIR, settings.LOG_FILE)
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.StreamHandler(),  # 输出到控制台
-        RotatingFileHandler(
-            log_file_path,
-            maxBytes=settings.LOG_MAX_BYTES,
-            backupCount=settings.LOG_BACKUP_COUNT
-        )
-    ]
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# 创建自定义格式器
+formatter = ShanghaiTimeFormatter(
+    fmt="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
 )
+
+# 控制台处理器
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(formatter)
+logger.addHandler(console_handler)
+
+# 文件处理器
+file_handler = RotatingFileHandler(
+    log_file_path,
+    maxBytes=settings.LOG_MAX_BYTES,
+    backupCount=settings.LOG_BACKUP_COUNT
+)
+file_handler.setFormatter(formatter)
+logger.addHandler(file_handler)
 logger = logging.getLogger(__name__)
 
 
@@ -100,6 +129,95 @@ app = FastAPI(
     description="视频广告自动识别和模糊处理 API",
     version="1.0.0"
 )
+
+
+@app.middleware("http")
+async def log_requests(request, call_next):
+    """记录请求和响应报文"""
+    import uuid
+    from fastapi.responses import Response
+    from starlette.responses import StreamingResponse
+    import json
+
+    request_id = str(uuid.uuid4())[:8]
+
+    # 记录请求
+    request_body = b""
+    if request.method in ["POST", "PUT", "PATCH"]:
+        request_body = await request.body()
+        try:
+            body_json = request_body.decode("utf-8")
+            if len(body_json) > 2000:
+                body_json = body_json[:2000] + "...(truncated)"
+        except:
+            body_json = f"<binary data, {len(request_body)} bytes>"
+    else:
+        body_json = ""
+
+    request_log = (
+        f"[{request_id}] >>> {request.method} {request.url.path} | "
+        f"headers={dict(request.headers)}"
+    )
+    if body_json:
+        request_log += f" | body={body_json}"
+    logger.info(request_log)
+
+    # 调用下一个处理器
+    response = await call_next(request)
+
+    # 获取响应体
+    response_body_str = ""
+
+    # 方法1: 直接读取 body 属性
+    if hasattr(response, "body") and response.body:
+        try:
+            if isinstance(response.body, bytes):
+                response_body_str = response.body.decode("utf-8")
+            elif isinstance(response.body, str):
+                response_body_str = response.body
+            else:
+                response_body_str = str(response.body)
+        except Exception as e:
+            response_body_str = f"<error: {e}>"
+
+    # 方法2: 对于流式响应，需要读取迭代器
+    elif hasattr(response, "body_iterator"):
+        try:
+            # 收集所有数据块
+            chunks = []
+            async for chunk in response.body_iterator:
+                chunks.append(chunk)
+            # 重建响应
+            body_bytes = b"".join(chunks)
+            response_body_str = body_bytes.decode("utf-8")
+
+            # 创建新的 body_iterator
+            async def rebuild_iterator():
+                for chunk in chunks:
+                    yield chunk
+
+            response.body_iterator = rebuild_iterator()
+        except Exception as e:
+            response_body_str = f"<streaming, error reading: {e}>"
+
+    # 截断过长的响应
+    if len(response_body_str) > 2000:
+        response_body_str = response_body_str[:2000] + "...(truncated)"
+
+    response_log = (
+        f"[{request_id}] <<< status={response.status_code} | "
+        f"headers={dict(response.headers)}"
+    )
+    if response_body_str:
+        response_log += f" | body={response_body_str}"
+    else:
+        response_log += " | body=<empty>"
+
+    logger.info(response_log)
+
+    # 添加请求ID到响应头
+    response.headers["X-Request-ID"] = request_id
+    return response
 
 # 包含路由
 app.include_router(router)

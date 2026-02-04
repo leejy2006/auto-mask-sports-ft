@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import subprocess
+import queue
 import cv2
 import threading
 import numpy as np
@@ -36,6 +37,111 @@ from pathlib import Path
 from tqdm import tqdm
 from PIL import Image
 from collections import defaultdict, deque
+import logging
+import datetime
+import pytz
+
+# 自定义日志格式器，使用上海时区
+class ShanghaiTimeFormatter(logging.Formatter):
+    """自定义日志格式器，使用上海时区 (UTC+8)"""
+    def __init__(self, fmt=None, datefmt=None, style='%'):
+        super().__init__(fmt, datefmt, style)
+        # 设置上海时区
+        self.tz = pytz.timezone('Asia/Shanghai')
+
+    def formatTime(self, record, datefmt=None):
+        # 将时间转换为上海时区
+        ct = datetime.datetime.fromtimestamp(record.created, tz=self.tz)
+        if datefmt:
+            s = ct.strftime(datefmt)
+        else:
+            s = ct.strftime("%Y-%m-%d %H:%M:%S")
+        return s
+
+def setup_logging():
+    """配置日志，使用上海时区"""
+    logger = logging.getLogger()
+    logger.setLevel(logging.INFO)
+
+    # 创建自定义格式器
+    formatter = ShanghaiTimeFormatter(
+        fmt="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"
+    )
+
+    # 控制台处理器
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+
+# 配置 logger
+logger = logging.getLogger(__name__)
+
+
+def get_video_bitrate(video_path: str) -> tuple:
+    """
+    使用 ffprobe 读取原视频的码率
+
+    Args:
+        video_path: 视频文件路径
+
+    Returns:
+        (bitrate_bps, width, height, fps) 码率(比特/秒)、宽度、高度、帧率
+        如果读取失败，返回默认值 (6000000, 0, 0, 0)
+    """
+    try:
+        cmd = [
+            "ffprobe",
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=bit_rate,width,height,r_frame_rate,duration",
+            "-of", "json",
+            video_path
+        ]
+
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+
+        if result.returncode != 0:
+            return 6000000, 0, 0, 0  # 默认 6Mbps
+
+        data = json.loads(result.stdout)
+
+        if not data.get("streams"):
+            return 6000000, 0, 0, 0
+
+        stream = data["streams"][0]
+
+        # 读取码率（比特/秒）
+        bitrate = stream.get("bit_rate")
+        if bitrate:
+            bitrate = int(bitrate)
+        else:
+            # 如果没有码率信息，尝试从文件大小和时长计算
+            duration = stream.get("duration")
+            if duration:
+                file_size = os.path.getsize(video_path)
+                bitrate = int((file_size * 8) / float(duration))
+            else:
+                bitrate = 6000000  # 默认 6Mbps
+
+        width = int(stream.get("width", 0))
+        height = int(stream.get("height", 0))
+
+        # 解析帧率 "30/1" -> 30.0
+        fps = 0
+        fps_str = stream.get("r_frame_rate")
+        if fps_str:
+            num, den = fps_str.split("/")
+            fps = int(num) // int(den)
+
+        return bitrate, width, height, fps
+
+    except FileNotFoundError:
+        # ffprobe 不存在，返回默认值
+        return 6000000, 0, 0, 0
+    except Exception as e:
+        # 其他错误，返回默认值
+        return 6000000, 0, 0, 0
 
 
 # 默认配置文件路径
@@ -51,7 +157,14 @@ def load_default_config():
 
 
 def merge_audio_ffmpeg(video_path: str, audio_source: str, output_path: str) -> bool:
-    """使用 ffmpeg 将原视频的音频合并到处理后的视频"""
+    """
+    使用 ffmpeg 将原视频的音频合并到处理后的视频
+
+    音视频同步策略：
+    1. 使用 -shortest 确保音视频长度一致（以较短的流为准）
+    2. 使用 -af aresample=async=1 确保音频采样率同步
+    3. 视频流使用 -c:v copy 不重新编码，保持时间戳
+    """
     try:
         temp_video = video_path + ".temp.mp4"
         os.rename(video_path, temp_video)
@@ -59,20 +172,14 @@ def merge_audio_ffmpeg(video_path: str, audio_source: str, output_path: str) -> 
         cmd = [
             "ffmpeg",
             "-y",
-            "-i",
-            temp_video,
-            "-i",
-            audio_source,
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0?",
-            "-async",
-            "1",
+            "-i", temp_video,       # 输入1：处理后的视频（无音频）
+            "-i", audio_source,     # 输入2：原视频（含音频）
+            "-c:v", "copy",         # 视频流直接复制，不重新编码
+            "-c:a", "aac",          # 音频编码为 AAC
+            "-map", "0:v:0",        # 使用输入1的视频流
+            "-map", "1:a:0?",       # 使用输入2的音频流（?表示可选）
+            "-shortest",            # 以最短的流为准，确保音视频长度一致
+            "-af", "aresample=async=1:first_pts=0",  # 音频重采样同步
             output_path,
         ]
 
@@ -82,33 +189,46 @@ def merge_audio_ffmpeg(video_path: str, audio_source: str, output_path: str) -> 
             os.remove(temp_video)
 
         if result.returncode != 0:
-            print(f"   ⚠️  音频合并失败，输出无音频视频")
+            logger.warning("   ⚠️  音频合并失败，输出无音频视频")
             if os.path.exists(temp_video):
                 os.rename(temp_video, output_path)
             return False
 
         return True
     except FileNotFoundError:
-        print(f"   ⚠️  未找到 ffmpeg，输出无音频视频")
+        logger.warning("   ⚠️  未找到 ffmpeg，输出无音频视频")
         if os.path.exists(video_path + ".temp.mp4"):
             os.rename(video_path + ".temp.mp4", video_path)
         return False
     except Exception as e:
-        print(f"   ⚠️  音频处理错误: {e}")
+        logger.warning(f"   ⚠️  音频处理错误: {e}")
         return False
 
 
 class FFmpegVideoWriter:
-    """基于 FFmpeg 的视频写入器，支持 CPU/GPU H264 编码 (优化版: 防阻塞/超时控制)"""
+    """基于 FFmpeg 的视频写入器，支持 CPU/GPU H264 编码 (优化版: 防阻塞/超时控制 + 非阻塞写入)"""
 
-    def __init__(self, filename, width, height, fps, use_gpu=False):
+    # 写入队列大小（帧数），超过此大小会阻塞
+    WRITE_QUEUE_SIZE = 30
+
+    def __init__(self, filename, width, height, fps, use_gpu=False, target_bitrate=None):
         self.filename = filename
         self.width = width
         self.height = height
         self.fps = fps
         self.use_gpu = use_gpu
+        self.target_bitrate = target_bitrate  # 目标码率（比特/秒），None 表示使用默认值
         self.process = None
+
+        # 非阻塞写入相关
+        self._write_queue = queue.Queue(maxsize=self.WRITE_QUEUE_SIZE)
+        self._write_thread = None
+        self._write_error = None
+        self._write_lock = threading.Lock()
+        self._stop_requested = False
+
         self._initialize_process()
+        self._start_write_thread()  # 启动写入线程
 
     def _check_nvenc_available(self):
         """检查是否有可用的 NVIDIA 编码器"""
@@ -120,21 +240,59 @@ class FFmpegVideoWriter:
         except Exception:
             return False
 
+    @staticmethod
+    def _format_bitrate(bps: int) -> str:
+        """
+        将比特/秒转换为 FFmpeg 可识别的格式
+
+        Args:
+            bps: 比特率（比特/秒）
+
+        Returns:
+            格式化后的码率字符串，如 "6M", "1500K"
+        """
+        if bps >= 1_000_000:
+            return f"{bps / 1_000_000:.0f}M"
+        elif bps >= 1_000:
+            return f"{bps / 1_000:.0f}K"
+        else:
+            return str(bps)
+
     def _initialize_process(self):
         # 确定编码器
         encoder = "libx264"
         preset = "fast"
-        
+
         # 如果请求使用 GPU 且环境支持
         if self.use_gpu:
             if self._check_nvenc_available():
                 encoder = "h264_nvenc"
                 preset = "p4"  # Medium preset for NVENC
-                print(f"   🚀 使用 NVENC GPU 编码: {encoder}")
+                logger.info(f"   🚀 使用 NVENC GPU 编码: {encoder}")
             else:
-                print(f"   ⚠️  未检测到 h264_nvenc，回退到 CPU 编码 (libx264)")
+                logger.warning(f"   ⚠️  未检测到 h264_nvenc，回退到 CPU 编码 (libx264)")
         else:
-            print(f"   🧠 使用 CPU 编码器: {encoder}")
+            logger.info(f"   🧠 使用 CPU 编码器: {encoder}")
+
+        # 确定码率参数
+        if self.target_bitrate:
+            # 使用原视频码率
+            bitrate_bps = self.target_bitrate
+            max_bitrate_bps = int(bitrate_bps * 1.3)
+            bufsize_bps = bitrate_bps * 2
+
+            # 转换为人类可读的格式（如 6M）
+            bitrate_str = self._format_bitrate(bitrate_bps)
+            maxrate_str = self._format_bitrate(max_bitrate_bps)
+            bufsize_str = self._format_bitrate(bufsize_bps)
+
+            logger.info(f"   📊 使用原视频码率: {bitrate_str}bps")
+        else:
+            # 使用默认值
+            bitrate_str = "6M"
+            maxrate_str = "8M"
+            bufsize_str = "12M"
+            logger.info(f"   📊 使用默认码率: 6Mbps")
 
         # 构建 ffmpeg 命令
         cmd = [
@@ -151,9 +309,9 @@ class FFmpegVideoWriter:
             "-c:v", encoder,
             "-pix_fmt", "yuv420p",
             "-preset", preset,
-            "-b:v", "6M",
-            "-maxrate", "8M",
-            "-bufsize", "12M",
+            "-b:v", bitrate_str,
+            "-maxrate", maxrate_str,
+            "-bufsize", bufsize_str,
             self.filename
         ]
         
@@ -173,49 +331,154 @@ class FFmpegVideoWriter:
         self._stderr_thread.start()
 
     def _drain_stderr(self):
-        """持续消耗 stderr 输出"""
+        """持续消耗 stderr 输出并保留最近的日志"""
+        self.stderr_logs = deque(maxlen=20)
         try:
-            for _ in self.process.stderr:
-                pass
+            for line in self.process.stderr:
+                # 解码并存入队列 (line 是 bytes)
+                try:
+                    decoded = line.decode('utf-8', errors='ignore').strip()
+                    if decoded:
+                        self.stderr_logs.append(decoded)
+                except Exception:
+                    pass
         except Exception:
             pass
 
+    def _print_error_logs(self):
+        """打印最近的错误日志"""
+        if hasattr(self, 'stderr_logs') and self.stderr_logs:
+            logger.error(f"\n❌ FFmpeg 错误日志 (最后 20 行):")
+            for log in self.stderr_logs:
+                logger.error(f"   {log}")
+        else:
+            logger.warning(f"\n⚠️ FFmpeg 未产生错误日志 (或被静音)")
+
+    def _start_write_thread(self):
+        """启动独立写入线程"""
+        def write_worker():
+            """写入线程 - 持续从队列取出数据写入 stdin"""
+            while not self._stop_requested:
+                try:
+                    # 等待帧数据，超时 0.5 秒检查停止标志
+                    frame_data = self._write_queue.get(timeout=0.5)
+
+                    # None 是结束信号
+                    if frame_data is None:
+                        break
+
+                    # 写入 FFmpeg stdin
+                    try:
+                        self.process.stdin.write(frame_data)
+                    except (BrokenPipeError, OSError) as e:
+                        with self._write_lock:
+                            self._write_error = e
+                        break
+
+                except queue.Empty:
+                    continue
+                except Exception as e:
+                    with self._write_lock:
+                        self._write_error = e
+                    break
+
+        self._write_thread = threading.Thread(target=write_worker, daemon=True)
+        self._write_thread.start()
+
     def write(self, frame):
-        """写入一帧"""
+        """
+        写入一帧，队列满时持续等待并每 2 秒打印日志
+        """
         if not self.isOpened():
             return False
-            
+
+        # 检查写入线程是否出错
+        with self._write_lock:
+            if self._write_error:
+                logger.error(f"❌ 写入线程错误: {self._write_error}")
+                self._print_error_logs()
+                return False
+
         try:
+            # 调整帧大小
             if frame.shape[0] != self.height or frame.shape[1] != self.width:
                 frame = cv2.resize(frame, (self.width, self.height))
-                
-            self.process.stdin.write(frame.tobytes())
-            return True
-        except BrokenPipeError:
-            print("❌ FFmpeg stdin 已关闭")
-            return False
+
+            frame_data = frame.tobytes()
+
+            # 将帧数据放入队列
+            try:
+                self._write_queue.put(frame_data, block=False)
+                return True
+            except queue.Full:
+                # 队列满，持续等待并每 2 秒打印日志
+                import time
+                wait_start = time.time()
+                logger.info(f"⏳ 写入队列已满 ({self.WRITE_QUEUE_SIZE} 帧)，等待 FFmpeg 编码...")
+                while True:
+                    try:
+                        self._write_queue.put(frame_data, timeout=2.0)
+                        waited = time.time() - wait_start
+                        logger.info(f"✅ 队列有空位，等待了 {waited:.1f} 秒")
+                        return True
+                    except queue.Full:
+                        waited = time.time() - wait_start
+                        logger.info(f"⏳ 仍在等待中... 已等待 {waited:.1f} 秒 (队列满: FFmpeg 编码速度慢于处理速度)")
+
         except Exception as e:
-            print(f"❌ 写入失败: {e}")
+            logger.error(f"❌ 写入失败: {e}")
+            self._print_error_logs()
             return False
 
     def isOpened(self):
         return self.process is not None and self.process.poll() is None
 
     def release(self):
+        """关闭写入器，正确清理资源"""
+        # 1. 停止写入线程
+        if self._write_thread and self._write_thread.is_alive():
+            self._stop_requested = True
+
+            # 发送结束信号
+            try:
+                self._write_queue.put(None, timeout=1.0)
+            except queue.Full:
+                pass
+
+            # 等待写入线程结束（最多等待 10 秒）
+            self._write_thread.join(timeout=10)
+
+            if self._write_thread.is_alive():
+                logger.warning("⚠️  写入线程未正常结束，强制退出")
+
+        # 2. 关闭 FFmpeg stdin
         if self.process:
             try:
                 self.process.stdin.close()
             except Exception:
                 pass
-                
+
+            # 3. 等待 FFmpeg 进程结束（编码可能需要一些时间）
             try:
-                # 等待进程结束，设置超时
-                self.process.wait(timeout=5)
+                self.process.wait(timeout=30)  # 增加超时时间，给 FFmpeg 足够时间完成编码
             except subprocess.TimeoutExpired:
-                print("⚠️ FFmpeg 未正常退出，强制 kill")
+                logger.warning("⚠️  FFmpeg 编码超时，强制 kill")
                 self.process.kill()
-                
+                self.process.wait()
+
+            # 4. 检查退出状态
+            if self.process.returncode != 0:
+                logger.warning(f"⚠️  FFmpeg 异常退出 (Return Code: {self.process.returncode})")
+                self._print_error_logs()
+
             self.process = None
+
+        # 5. 清理队列
+        while not self._write_queue.empty():
+            try:
+                self._write_queue.get_nowait()
+            except queue.Empty:
+                break
 
 
 class AdClassifier(nn.Module):
@@ -272,15 +535,15 @@ def load_all_brand_classifiers(model_dirs: list, device: torch.device) -> dict:
 
     for model_dir in model_dirs:
         if not os.path.exists(model_dir):
-            print(f"   ⚠️  跳过不存在的目录: {model_dir}")
+            logger.warning(f"   ⚠️  跳过不存在的目录: {model_dir}")
             continue
 
         try:
             model, brand_name, classes = load_brand_classifier(model_dir, device)
             classifiers[brand_name] = (model, classes)
-            print(f"   ✅ {brand_name}")
+            logger.info(f"   ✅ {brand_name}")
         except Exception as e:
-            print(f"   ❌ 加载失败 {model_dir}: {e}")
+            logger.error(f"   ❌ 加载失败 {model_dir}: {e}")
 
     return classifiers
 
@@ -807,7 +1070,7 @@ def process_video(
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        print(f"❌ 无法打开视频: {video_path}")
+        logger.error(f"❌ 无法打开视频: {video_path}")
         return False
 
     fps = int(cap.get(cv2.CAP_PROP_FPS))
@@ -821,16 +1084,22 @@ def process_video(
     original_ext = video_path_obj.suffix  # 原扩展名，如 .avi, .mp4
 
     # 输出原视频基础信息
-    print(f"\n{'='*50}")
-    print(f"📼 原视频信息: {video_path}")
-    print(f"{'='*50}")
-    print(f"📐 分辨率: {width}x{height}")
-    print(f"🎞️  帧率: {fps} FPS")
-    print(f"🎬 总帧数: {total_frames}")
-    print(f"📦 容器格式: {original_ext}")
+    logger.info(f"\n{'='*50}")
+    logger.info(f"📼 原视频信息: {video_path}")
+    logger.info(f"{'='*50}")
+    logger.info(f"📐 分辨率: {width}x{height}")
+    logger.info(f"🎞️  帧率: {fps} FPS")
+    logger.info(f"🎬 总帧数: {total_frames}")
+    logger.info(f"📦 容器格式: {original_ext}")
     duration = total_frames / fps if fps > 0 else 0
-    print(f"⏱️  时长: {duration:.2f} 秒 ({duration/60:.1f} 分钟)")
-    print(f"{'='*50}\n")
+    logger.info(f"⏱️  时长: {duration:.2f} 秒 ({duration/60:.1f} 分钟)")
+
+    # 读取原视频码率
+    original_bitrate, _, _, _ = get_video_bitrate(video_path)
+    if original_bitrate > 0:
+        bitrate_mbps = original_bitrate / 1_000_000
+        logger.info(f"📊 原视频码率: {bitrate_mbps:.2f} Mbps")
+    logger.info(f"{'='*50}\n")
 
     suffix = "_masked_debug" if debug else "_masked"
     output_file = os.path.join(output_path, f"{video_name}{suffix}{original_ext}")
@@ -842,16 +1111,24 @@ def process_video(
         use_gpu_encode = True
     elif isinstance(device, torch.device) and device.type == "cuda":
         use_gpu_encode = True
-        
+
     try:
-        out = FFmpegVideoWriter(output_file, width, height, fps, use_gpu=use_gpu_encode)
+        # 传递原视频码率给 FFmpegVideoWriter
+        out = FFmpegVideoWriter(
+            output_file,
+            width,
+            height,
+            fps,
+            use_gpu=use_gpu_encode,
+            target_bitrate=original_bitrate if original_bitrate > 0 else None
+        )
     except Exception as e:
-        print(f"❌ 无法初始化视频写入器: {e}")
+        logger.error(f"❌ 无法初始化视频写入器: {e}")
         cap.release()
         return False
 
     if not out.isOpened():
-        print(f"❌ 视频写入器未正常启动")
+        logger.error(f"❌ 视频写入器未正常启动")
         cap.release()
         return False
 
@@ -1107,24 +1384,29 @@ def process_video(
         if stats["total_ads"] > 0
         else 0
     )
-    print(f"✅ {video_name}: 检测 {stats['total_ads']} 个广告, 打码 {stats['masked_count']} 个目标品牌")
+    logger.info(f"✅ {video_name}: 检测 {stats['total_ads']} 个广告, 打码 {stats['masked_count']} 个目标品牌")
     if vote_buffer:
-        print(f"   🗳️  投票窗口: {vote_window} 帧")
-    print(f"   🚀 跟踪优化: 分类 {stats['classify_count']} 次 (缓存命中 {cache_hit_rate:.1f}%)")
-    print(f"   ⏱️  时序补偿: Max Gap {max_missing_frames}, IoU {iou_threshold}")
+        logger.info(f"   🗳️  投票窗口: {vote_window} 帧")
+    # 分类优化：跳过 Board Ad 的分类，减少 CNN 推理次数
+    skipped_count = stats["total_ads"] - stats["classify_count"]
+    logger.info(f"   📊 分类统计: CNN 分类 {stats['classify_count']} 次, 跳过 {skipped_count} 次 ({cache_hit_rate:.1f}%)")
+    logger.info(f"   ⏱️  时序补偿: Max Gap {max_missing_frames}, IoU {iou_threshold}")
     if consistency_fixer.compensated_count > 0:
-        print(f"   🔧 补偿检测: {consistency_fixer.compensated_count} 个框被时序补偿修复")
-    print(f"   输出: {output_file}")
+        logger.info(f"   🔧 补偿检测: {consistency_fixer.compensated_count} 个框被时序补偿修复")
+    logger.info(f"   输出: {output_file}")
 
     # 检查最终文件是否存在
     if not os.path.exists(output_file):
-        print(f"❌ 输出文件不存在: {output_file}")
+        logger.error(f"❌ 输出文件不存在: {output_file}")
         return False
 
     return True
 
 
 def main():
+    # 配置日志（使用上海时区）
+    setup_logging()
+
     config = load_default_config()
     default_seg_model = config.get("models", {}).get("segment_model_path")
     default_cls_models = config.get("models", {}).get("brands_classify_model_path", [])
@@ -1205,16 +1487,16 @@ def main():
     args = parser.parse_args()
 
     if not args.ad_seg_model_path:
-        print("❌ 未指定 YOLO 分割模型路径")
+        logger.error("❌ 未指定 YOLO 分割模型路径")
         return
 
     # yolo_only 模式下，分类器和品牌不是必需的
     if not args.yolo_only:
         if not args.ad_cls_model_paths:
-            print("❌ 未指定 CNN 分类器目录")
+            logger.error("❌ 未指定 CNN 分类器目录")
             return
         if not args.mask_brands:
-            print("❌ 未指定需要打码的品牌")
+            logger.error("❌ 未指定需要打码的品牌")
             return
 
     # 设备配置
@@ -1225,40 +1507,40 @@ def main():
     else:
         device = torch.device("cpu")
 
-    print("=" * 60)
-    print("🎬 视频广告打码工具 (增强版)")
-    print("=" * 60)
-    print(f"📹 视频数量: {len(args.videos)}")
+    logger.info("=" * 60)
+    logger.info("🎬 视频广告打码工具 (增强版)")
+    logger.info("=" * 60)
+    logger.info(f"📹 视频数量: {len(args.videos)}")
     if args.yolo_only:
-        print(f"🔍 模式: YOLO 只检模式 (跳过 CNN 分类)")
+        logger.info(f"🔍 模式: YOLO 只检模式 (跳过 CNN 分类)")
     else:
-        print(f"🎯 目标品牌: {', '.join(args.mask_brands)}")
-        print(f"🤖 分类器数量: {len(args.ad_cls_model_paths)}")
-    print(f"📂 输出目录: {args.output_path}")
-    print(f"🖥️  设备: {device}")
-    print(f"📊 YOLO 阈值: {args.conf_threshold}")
+        logger.info(f"🎯 目标品牌: {', '.join(args.mask_brands)}")
+        logger.info(f"🤖 分类器数量: {len(args.ad_cls_model_paths)}")
+    logger.info(f"📂 输出目录: {args.output_path}")
+    logger.info(f"🖥️  设备: {device}")
+    logger.info(f"📊 YOLO 阈值: {args.conf_threshold}")
     if args.no_track:
-        print(f"ℹ️  跟踪模式: 禁用 (--no-track)")
+        logger.info(f"ℹ️  跟踪模式: 禁用 (--no-track)")
     if not args.yolo_only:
-        print(
+        logger.info(
             f"🗳️  投票窗口: {args.vote_window} 帧"
             if args.vote_window > 0
             else "🗳️  投票: 禁用"
         )
-        print(f"📊 分类阈值: {args.cls_threshold}")
+        logger.info(f"📊 分类阈值: {args.cls_threshold}")
         if args.adaptive_threshold:
-            print(f"🔄 自适应阈值: 启用")
-    print("=" * 60)
+            logger.info(f"🔄 自适应阈值: 启用")
+    logger.info("=" * 60)
 
     os.makedirs(args.output_path, exist_ok=True)
 
     # 加载 YOLO 模型
-    print("\n📦 加载 YOLO 分割模型...")
+    logger.info("\n📦 加载 YOLO 分割模型...")
     if not os.path.exists(args.ad_seg_model_path):
-        print(f"❌ 模型不存在: {args.ad_seg_model_path}")
+        logger.error(f"❌ 模型不存在: {args.ad_seg_model_path}")
         return
     seg_model = YOLO(args.ad_seg_model_path)
-    print("✅ YOLO 模型加载成功")
+    logger.info("✅ YOLO 模型加载成功")
 
     # yolo_only 模式：跳过分类器加载
     if args.yolo_only:
@@ -1267,7 +1549,7 @@ def main():
         transform = None
     else:
         # 加载分类器
-        print("\n📦 加载品牌二分类器...")
+        logger.info("\n📦 加载品牌二分类器...")
         needed_paths = []
         for path in args.ad_cls_model_paths:
             brand_name = os.path.basename(path)
@@ -1275,24 +1557,24 @@ def main():
                 needed_paths.append(path)
 
         if not needed_paths:
-            print(f"❌ 没有找到目标品牌的分类器!")
+            logger.error(f"❌ 没有找到目标品牌的分类器!")
             return
 
-        print(f"   📋 需要加载: {[os.path.basename(p) for p in needed_paths]}")
+        logger.info(f"   📋 需要加载: {[os.path.basename(p) for p in needed_paths]}")
         classifiers = load_all_brand_classifiers(needed_paths, device)
 
         if not classifiers:
-            print("❌ 没有成功加载任何分类器!")
+            logger.error("❌ 没有成功加载任何分类器!")
             return
 
-        print(f"✅ 成功加载 {len(classifiers)} 个分类器")
+        logger.info(f"✅ 成功加载 {len(classifiers)} 个分类器")
 
         valid_brands = [b for b in args.mask_brands if b in classifiers]
         if not valid_brands:
-            print("❌ 没有有效的目标品牌!")
+            logger.error("❌ 没有有效的目标品牌!")
             return
 
-        print(f"\n🎯 有效目标品牌: {valid_brands}")
+        logger.info(f"\n🎯 有效目标品牌: {valid_brands}")
 
         # 数据预处理
         transform = transforms.Compose(
@@ -1304,10 +1586,10 @@ def main():
         )
 
     # 处理视频
-    print("\n" + "=" * 60)
+    logger.info("\n" + "=" * 60)
     for video in args.videos:
         if not os.path.exists(video):
-            print(f"❌ 视频不存在: {video}")
+            logger.error(f"❌ 视频不存在: {video}")
             continue
 
         process_video(
@@ -1331,7 +1613,7 @@ def main():
             args.max_displacement,
         )
 
-    print("\n✅ 全部处理完成!")
+    logger.info("\n✅ 全部处理完成!")
 
 
 if __name__ == "__main__":

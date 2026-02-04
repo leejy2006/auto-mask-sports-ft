@@ -7,7 +7,7 @@ GIT_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 BUILD_TIME=$(date "+%Y-%m-%d %H:%M:%S")
 
 # 镜像名称 (可修改)
-IMAGE_NAME="registry.cmvideo.cn/operation-dev/scep-auto-mask:latest"
+IMAGE_NAME="registry.cmvideo.cn/operation-dev/scep-auto-mask:1.0.3"
 
 echo "Building Docker image..."
 echo "  Git Commit: $GIT_COMMIT"
